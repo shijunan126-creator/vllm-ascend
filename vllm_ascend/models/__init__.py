@@ -155,3 +155,7 @@ def register_model():
         "Step5MTP",
         "vllm_ascend.models.step5.mtp:AscendStep5MTP",
     )
+    ModelRegistry.register_model(
+        "InfixV1ForCausalLM",
+        "vllm_ascend.models.infix_v1.model:AscendInfixV1ForCausalLM",
+    )
