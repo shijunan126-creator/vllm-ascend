@@ -66,36 +66,40 @@ Layers `[0, 1, 4]` cover all 3 layer archetypes (Dense+FullAttn, MoE+SWA `192/12
 ## 3. Phase 2: Updatable ACLGraph (`torch.npu.NPUGraph`) Adaptation (Verified on `Ascend950PR_9579`)
 
 ### 3.1 Architecture & Implementation
-- **`vllm-ascend` Native Graph Mode & Auto Post-Load Hook (`model.py`)**:
-  - `AscendInfixV1ForCausalLM.process_weights_after_loading()` automatically activates Stage 7a-Max MXFP8 after checkpoint loading when `tensor_parallel_size == 1` and `quant_config is None` (controlled via `VLLM_ASCEND_INFIX_V1_STAGE7_MODE=mxfp8|fp8|w4a8_mxfp4|off`; idempotent across reloads; safely skipped / guarded against `TP > 1` so multi-rank TP never bypasses `RowParallelLinear` all-reduce).
-  - `InfixV1Model` is decorated with `@support_torch_compile`, sizes its precomputed RoPE tables from `vllm_config.model_config.max_model_len` (supporting `> 32768` with zero hot-path `.item()`/`.cpu()`/`.tolist()` syncs), and aligns `compute_logits()` with `LogitsProcessor` (`org_vocab_size` trim, `scale`, `soft_cap`).
-  - **Path Boundary Note**: `AscendInfixV1ForCausalLM.forward()` routes attention through `vllm.Attention` (PagedKV, where SWA layers currently zero-pad `v_head_dim 128→192`), whereas the `5.83 ms / 14.43 ms / 2.146 ms` benchmark figures below measure the direct static BSND `FIA_v2` path exposed via `aclgraph.InfixV1ACLGraphRunner`.
-- **Standalone / BSND Updatable ACLGraph Runtime (`aclgraph.py`)**:
-  - Captures the entire Stage 7a-Max hybrid decode step (`Dense FFN + 3×SWA + 1×FullAttn + MXFP8 MoE + LM Head`) in ONE `torch.npu.NPUGraph` (with optional `super_kernel_optimize()`).
-  - Updates per-sequence `actual_seq_kvlen` dynamically without recapture via CANN 9.3 `ExternalEvent` + `graph_task_group_begin/end` + `graph_task_update_begin/end` on an async `update_stream` (`replay() -> update()` hides 83% of CPU update latency on 5L and >99% on 42L).
-  - Native SWA `W=512` (asymmetric `head_dim=192 / v_head_dim=128`, `learnable_sink` bf16) via `sparse_mode=4, pre_tokens=511, next_tokens=0` (bit-exact `cos=1.000000` for `S<=512`; `cos>=0.999866`, `top1_match=True` across `S=521 > 512` in heterogeneous multi-batch decode).
-  - **Shared FIA Workspace (`allocate_shared_fia_v2_workspace`)**: ONE `32.0 MB` workspace tensor shared across all hybrid layers (`-80%` workspace HBM on 5L; `-97.6%` / `~1.31 GB` saved on 42L).
-  - **Multi-Batch Zero-Copy Strided-QKV Triton Scatter (`batch_seq_stride`)**: scatters batch item `b` directly to `b * max_cache_len + pos[b]` inside `[B, max_cache_len, Nkv, D]` BSND KV-caches inside `NPUGraph` (verified bit-exact `max_diff=0.0` for `B=1, 4, 16`).
+- **`vllm-ascend` Native Graph Mode & Auto Post-Load Hook (`model.py` + `ops.py`)**:
+  - `AscendInfixV1ForCausalLM.process_weights_after_loading()` activates Stage 7a-Max after checkpoint loading when `tensor_parallel_size == 1` and `quant_config is None` (controlled via `VLLM_ASCEND_INFIX_V1_STAGE7_MODE=mxfp8|fp8|w4a8_mxfp4|off`; idempotent; guarded against `TP > 1`). **Single-card HBM note**: full 42-layer 209B in `mxfp8` requires ~219 GiB total weights (exceeds 1×128 GiB card — use multi-card `TP > 1` or explicitly set `VLLM_ASCEND_INFIX_V1_STAGE7_MODE=w4a8_mxfp4` [~114 GiB] for single-card full-model runs).
+  - `InfixV1Model` is decorated with `@support_torch_compile`, sizes RoPE tables from `vllm_config.model_config.max_model_len` (verified `65536` with 0 `.item()`/`.cpu()`/`.tolist()` syncs), and aligns `compute_logits()` with `LogitsProcessor` (`org_vocab_size` trim, `scale`, `soft_cap`).
+  - **Dynamo Dynamic-Shape Safety (`ops.py`)**: `Strided-QKV Triton`, `AddRMSNormDynMXQuant`, `InfixV1MXFP8Linear` (`1GMM`/`QMM`, device-keyed `_MXFP8_GL_CACHE`), `InfixV1AdaptiveMXFP8Linear`, `InfixV1AdaptiveMXFP8MLP`, `SwiGLUMXQuant`, and `infix_v1_fused_moe_forward` (including scoped HF32 router & `npu_moe_init_routing_v2`) are all wrapped via `torch.library.custom_op` + `@register_fake`. Verified `graph_break_count == 0` and `0` `ConstraintViolationError` under `torch._dynamo.mark_dynamic(..., 0)` on Ascend 950PR (note: real `vllm serve` E2E verification still requires a `vllm`-installed 950PR image).
+  - **Path Boundary Note**: `AscendInfixV1ForCausalLM.forward()` uses `vllm.Attention` (PagedKV, where SWA currently zero-pads `v_head_dim 128→192`), whereas the benchmarks below directly invoke the production BSND runtime `vllm_ascend.models.infix_v1.aclgraph.InfixV1ACLGraphRunner`.
+- **Unified Standalone / BSND Updatable ACLGraph Runtime (`aclgraph.py`)**:
+  - Captures the entire Stage 7a-Max hybrid decode step (`Dense FFN + 3×SWA + 1×FullAttn + MXFP8 MoE + LM Head + in-graph argmax/feedback & pos+1`) in ONE `torch.npu.NPUGraph`.
+  - Updates per-sequence `actual_seq_kvlen` dynamically without recapture via CANN 9.3 `ExternalEvent` + `graph_task_group_begin/end` + `graph_task_update_begin/end` on an async `update_stream` (`replay() -> update()` with 1 inter-step `current_stream().synchronize()` per token matching `vllm_ascend/compilation/acl_graph.py:277`; zero intra-step host sync across layers).
+  - **Unified SWA `W=512` Semantics**: `InfixV1ACLGraphRunner.run_eager_step()` and captured `NPUGraph` both execute `FIA_v2 (sparse_mode=4, pre_tokens=511, next_tokens=0)` on the static BSND buffer, yielding **100% bit-exact (`537/537`)** 32-token autoregressive parity across `S=505→537`. *(Transparency note: comparing `FIA_v2 sparse_mode=4` against legacy sliced eager `k[:, -512:] + sparse_mode=0` has `~1.2e-4` BF16 reduction-order ULP diff; single-step logits match at `cos >= 0.9993`, `13/14` top-1, while 5-layer greedy flips a near-tie at `kvlen=509` and cascades to `510/537`.)*
+  - **Shared FIA Workspace**: ONE `32.0 MB` workspace tensor shared across all hybrid layers (`-80%` on 5L; `-97.6%` / `~1.31 GB` saved on 42L).
 
-### 3.2 5-Layer Real-Weight `[0, 1, 2, 3, 4]` ACLGraph Benchmarks (BF16 / MXFP8)
+### 3.2 5-Layer Real-Weight `[0, 1, 2, 3, 4]` Benchmarks (Directly via Production `InfixV1ACLGraphRunner` + `ops.py`)
 
-| Mode (`B=1`, 32-tok decode) | Wall (`ms/tok`) | NPU Event (`ms/tok`) | Throughput (`tok/s`) | Speedup vs HF / Stage 0 | Parity vs Eager |
-| :--- | :---: | :---: | :---: | :---: | :---: |
+Reproducible script on 950PR: `/workspace/infix-v1-dev/bench_phase2_unified_5layer.py` (multi-run medians, timing includes inter-step stream sync + `update_fia_v2_tasks` + output token copy):
+
+| Mode (`B=1`, 32-tok decode) | Wall Median (`ms/tok`) | NPU Event (`ms/tok`) | Throughput (`tok/s`) | Speedup vs HF / Stage 0 | 32-tok Autoregressive Parity |
+| :--- | :---: | :---: | :---: | :---: | :--- |
 | Stage 0 HF Eager BF16 | `108.75 ms` | — | `9.2 tok/s` | `1.0×` | Ref |
-| Stage 7a-Max HF `model.generate()` | `2.584 ms` | — | `387.1 tok/s` | `1.00×` / `42.1×` | `match_hf=True` |
-| Stage 7a-Max Eager Custom Loop | `2.244 ms` | `2.243 ms` | `445.6 tok/s` | `1.15×` / `48.5×` | `43/43` exact |
-| **Phase 2 Updatable ACLGraph (`S=11`)** | **`2.146 ms`** | **`2.145 ms`** | **`466.0 tok/s`** | **`1.20×` / `50.7×`** | **`43/43` exact (`cos=1.000000`)** |
-| **Phase 2 Pure Static Graph Floor (+SuperKernel)** | **`2.071 ms`** | **`2.069 ms`** | **`483.3 tok/s`** | **`1.25×` / `52.5×`** | Physical on-device floor |
+| Stage 7a-Max Unified Eager (`run_eager_step`) | `2.864–2.878 ms` | `2.860–2.873 ms` | `347.4–349.1 tok/s` | `37.8×` | Ref (same `FIA_v2 sparse_mode=4`) |
+| Stage 7a-Max HF `model.generate()` | `2.584–2.592 ms` | — | `385.9–387.1 tok/s` | `1.00×` / `42.0×` | `match_hf=True` |
+| **Phase 2 Prod `InfixV1ACLGraphRunner` (`S=11`)** | **`2.154–2.187 ms`** | **`2.153–2.185 ms`** | **`457.3–464.3 tok/s`** | **`1.20×` / `50.5×`** | **`43/43` (100% bit-exact)** |
+| **Phase 2 Prod `InfixV1ACLGraphRunner` (`S=505→537`, SWA `>512`)** | **`2.200 ms`** | **`2.198 ms`** | **`454.5 tok/s`** | **`1.18×` / `49.4×`** | **`537/537` (100% bit-exact vs Unified Eager)** |
 
-#### Multi-Batch Updatable ACLGraph Throughput Scaling (Shared `32.0 MB` Workspace, Heterogeneous `actual_seq_kvlen`)
+> **SuperKernel & Static Floor Note**: Calling `graph.super_kernel_optimize()` on the Updatable ACLGraph measured `2.159–2.163 ms` (`462–463 tok/s`, no measurable gain over standard Updatable ACLGraph on 5 layers). The `2.070 ms` (`483.1 tok/s`) figure measured earlier is a **fixed-`kvlen` pure static graph back-to-back replay diagnostic** (excluding inter-step `sync` and `ExternalEvent` updates) isolating the on-device execution floor (`~0.08 ms` below the Updatable ACLGraph).
 
-| Batch `B` | Shared FIA WS | Updatable ACLGraph (`ms/step`) | NPU Event (`ms`) | Total Throughput (`tok/s`) | HBM (`GiB`) | Heterogeneous SWA `>512` Parity |
-| :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `1` | `32.0 MB` | `2.146 ms` | `2.145 ms` | **`466.0 tok/s`** | `21.96 GiB` | `S=11`: `43/43` exact |
-| `2` | `32.0 MB` | `2.634 ms` | `2.633 ms` | **`759.2 tok/s`** | `21.98 GiB` | — |
-| `4` | `32.0 MB` | `3.030 ms` | `3.028 ms` | **`1,320.3 tok/s`** | `22.02 GiB` | `[12, 521, 12, 521]`: `cos=1.000 / 0.999866`, `4/4 top1=True` |
-| `8` | `32.0 MB` | `3.854 ms` | `3.852 ms` | **`2,075.8 tok/s`** | `22.09 GiB` | — |
-| `16` | `32.0 MB` | `4.924 ms` | `4.923 ms` | **`3,249.1 tok/s`** | `22.24 GiB` | — |
+#### Multi-Batch Scaling via Production `InfixV1ACLGraphRunner` (Shared `32.0 MB` WS, `ops.py` `batch_seq_stride`)
+
+| Batch `B` | Shared FIA WS | Median (`ms/step`) | NPU Event (`ms`) | Total Throughput (`tok/s`) | HBM (`GiB`) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| `1` | `32.0 MB` | `2.154 ms` | `2.153 ms` | **`464.3 tok/s`** | `21.94 GiB` |
+| `2` | `32.0 MB` | `2.651 ms` | `2.649 ms` | **`754.3 tok/s`** | `21.96 GiB` |
+| `4` | `32.0 MB` | `3.383 ms` | `3.381 ms` | **`1,182.4 tok/s`** | `22.00 GiB` |
+| `8` | `32.0 MB` | `4.243 ms` | `4.240 ms` | **`1,885.4 tok/s`** | `22.07 GiB` |
+| `16` | `32.0 MB` | `5.185 ms` | `5.184 ms` | **`3,085.8 tok/s`** | `22.23 GiB` |
 
 ## 4. Next Steps (Phase 3)
 1. **End-to-End `vllm serve` ACLGraph Verification** on 950PR (`--compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'`) with a saved 5-layer real-weight checkpoint `[0, 1, 2, 3, 4]`.

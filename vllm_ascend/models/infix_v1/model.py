@@ -76,6 +76,7 @@ from vllm_ascend.models.infix_v1.ops import (
     InfixV1AdaptiveMXFP8Linear,
     InfixV1MXFP8Linear,
     InfixV1PrecomputedRoPE,
+    infix_v1_adaptive_mxfp8_mlp,
     infix_v1_add_rms_norm_dynamic_mx_quant,
     infix_v1_fused_moe_forward,
     infix_v1_qknorm_partial_rope,
@@ -180,6 +181,19 @@ class InfixV1MLP(nn.Module):
             act_q, act_s = infix_v1_swiglu_mx_quant(gu.reshape(-1, gu.shape[-1]), limit=self.swiglu_limit)
             return self.down_mx.forward_prequant(act_q, act_s, x.shape)
         if self.mxfp8_mode == "adaptive" and self.gate_up_mx is not None and self.down_mx is not None:
+            if (
+                getattr(self.gate_up_proj, "bias", None) is None
+                and getattr(self.down_proj, "bias", None) is None
+            ):
+                return infix_v1_adaptive_mxfp8_mlp(
+                    x,
+                    self.gate_up_proj.weight,
+                    self.down_proj.weight,
+                    self.gate_up_mx,
+                    self.down_mx,
+                    mxfp8_thresh=self.mxfp8_adaptive_thresh,
+                    swiglu_limit=self.swiglu_limit,
+                )
             num_tokens = x.numel() // x.shape[-1]
             if num_tokens >= self.mxfp8_adaptive_thresh:
                 gu = self.gate_up_mx(x)
@@ -843,6 +857,10 @@ class AscendInfixV1ForCausalLM(nn.Module, SupportsPP):
         Controlled via `VLLM_ASCEND_INFIX_V1_STAGE7_MODE` (`mxfp8` default | `fp8` | `w4a8_mxfp4` | `off`).
         Skipped automatically when an external `quant_config` is supplied or `tensor_parallel_size > 1`
         so multi-GPU TP runs stay on TP-safe `RowParallelLinear` BF16 without silent accuracy bugs.
+
+        Memory note: full 42-layer 209B InfiX-V1 in `mxfp8` requires ~219 GiB total weights
+        (use multi-card `TP > 1` or explicitly set `VLLM_ASCEND_INFIX_V1_STAGE7_MODE=w4a8_mxfp4`
+        [~114 GiB] when fitting all 42 layers on a single 128 GiB Ascend 950PR card).
         """
         mode = os.environ.get("VLLM_ASCEND_INFIX_V1_STAGE7_MODE", "mxfp8").strip().lower()
         if mode in ("", "off", "none", "bf16", "0", "false"):
