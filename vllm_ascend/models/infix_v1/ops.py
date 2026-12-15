@@ -103,10 +103,19 @@ class InfixV1PrecomputedRoPE(nn.Module):
         self._max_cached = max_len
 
     def _ensure_capacity(self, positions: torch.Tensor) -> None:
-        need = int(positions.max().item()) + 1 if positions.numel() > 0 else 1
-        if need > self._max_cached or self.cos_table.device != positions.device:
-            new_len = max(self._max_cached, need)
-            self._build_cache(new_len, device=positions.device)
+        # Never read positions.max() back to the host here: `.item()` is a
+        # device->host synchronization that stalls the NPU stream once per
+        # attention layer (~59 us per call on Ascend950PR_9579 / CANN 9.3.0-beta.2,
+        # ~0.20 ms across 5 layers, and breaks ACLGraph capture). The table is
+        # pre-built for max_position_embeddings at model init; grow it explicitly
+        # on the host via ensure_capacity_host() when a longer context is needed.
+        if self.cos_table.device != positions.device:
+            self._build_cache(self._max_cached, device=positions.device)
+
+    def ensure_capacity_host(self, max_position: int) -> None:
+        """Grow the RoPE cache from a host-known max position (zero device sync)."""
+        if max_position + 1 > self._max_cached:
+            self._build_cache(max_position + 1, device=self.cos_table.device)
 
     def get_cos_sin(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Return `(cos, sin)` in fp32 with shape `[..., 1, rotary_dim]`."""
@@ -587,8 +596,8 @@ def infix_v1_strided_qkv_qknorm_rope_kvcache(
         )
         rotary_pairs = rope_cache.rotary_dim // 2
         pos_flat = positions.reshape(-1)
-        if 2 <= tokens <= 15 and num_q_heads % 8 == 0:
-            bq = 8
+        if 1 <= tokens <= 15 and num_q_heads % 8 == 0:
+            bq = 4 if tokens == 1 else 8
             grid = (tokens * (num_q_heads // bq + 2),)
             _infix_v1_qknorm_rope_kvcache_small_kernel[grid](
                 qkv_2d,
@@ -744,6 +753,27 @@ class InfixV1MXFP8Linear(nn.Module):
         return self.forward_prequant(x_q, x_s, orig_shape)
 
 
+class InfixV1AdaptiveMXFP8Linear(nn.Module):
+    """Token-count adaptive BF16/MXFP8 linear (`T < mxfp8_thresh`: BF16 L2-hit; `T >= mxfp8_thresh`: MXFP8).
+
+    Verified on Ascend950PR_9579 for `o_proj` and `share_expert`: avoids T=1/11 dynamic-quant
+    overhead while saving -0.42 ms (-2.8%) at S=640 across 5 layers with <0.3 GiB extra weight HBM.
+    """
+
+    def __init__(self, bf16_linear: nn.Module, mxfp8_thresh: int = 128) -> None:
+        super().__init__()
+        self.bf16_linear = bf16_linear
+        self.mxfp8_thresh = int(mxfp8_thresh)
+        self.mx_linear = InfixV1MXFP8Linear(bf16_linear.weight.data, use_1gmm_small_t=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        num_tokens = x.numel() // x.shape[-1]
+        if num_tokens >= self.mxfp8_thresh:
+            return self.mx_linear(x)
+        out = self.bf16_linear(x)
+        return out[0] if isinstance(out, tuple) else out
+
+
 def infix_v1_swiglu(x: torch.Tensor, limit: float = 0.0) -> torch.Tensor:
     """Fused SwiGLU or ClippedSwiGLU (`limit > 0`, e.g. 16.0 on layers 39..41)."""
     if limit > 0.0:
@@ -816,6 +846,7 @@ def infix_v1_fused_moe_forward(
     w_down_scale: torch.Tensor | None = None,
     quant_mode: str = "auto",
     gate_weight_t: torch.Tensor | None = None,
+    router_precision: str = "hf32",
 ) -> torch.Tensor:
     """Full CANN 9.3 fused MoE forward supporting `bf16`, `fp8`, `mxfp8`, and `w4a8_mxfp4`."""
     orig_shape = x.shape
@@ -826,9 +857,9 @@ def infix_v1_fused_moe_forward(
     if quant_mode == "auto":
         quant_mode = "fp8" if (w_gate_up_scale is not None and w_down_scale is not None) else "bf16"
 
-    # Scoped HF32 for fp32 router GEMM: 3.47x faster @ T=640 (83.2->24.0us), 99.84%-100% real top-13 match
+    # Scoped HF32 (default: 3.47x faster @ T=640, 99.84%-100% real top-13 match) or exact FP32 fallback
     prev_hf32 = torch_npu.npu.matmul.allow_hf32
-    torch_npu.npu.matmul.allow_hf32 = True
+    torch_npu.npu.matmul.allow_hf32 = router_precision == "hf32"
     if gate_weight_t is not None:
         router_logits = torch.mm(x_2d.to(torch.float32), gate_weight_t)
     else:

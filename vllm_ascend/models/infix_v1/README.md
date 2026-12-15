@@ -34,7 +34,7 @@ Every adjacent operator pair in `InfiX-V1-base` was empirically benchmarked on 9
 | **Stage 5** (CANN Adj-Op Fusion, BF16) | `10.43 ms` (`20.6x`) | `27.07 ms` (`13.5x`) | `238.3 tok/s` (`25.9x`) | `40.68 GiB` | `0.999936` / `0.999934` (`top1=True`) |
 | **Stage 6b** (FP8 E4M3 MoE + Triton QKNorm+RoPE) | `6.39 ms` (`33.6x`) | `18.03 ms` (`20.3x`) | `229.8 tok/s` (`25.0x`) | `22.16 GiB` (-45.5%) | `0.999859` / `0.999924` (`top1=True`) |
 | **Stage 7a+** (Full MXFP8 + Strided-QKV Triton KVCache) | `5.88 ms` (`36.5x`) | `15.15 ms` (`24.2x`) | `372.9 tok/s` (`40.5x`) | `21.83 GiB` (-46.3%) | `0.999039` / `0.999392` (`top1=True`) |
-| **Stage 7a-Max** (Roofline-Saturated MXFP8: 56c Triton + HF32 Router + PreRouteMX) | **`5.83 ms` (`36.9x`)** | **`14.85 ms` (`24.7x`)** | **`441.7 tok/s` (1-step `2.26 ms`) / `371.7` (`gen`)** | `21.83 GiB` (-46.3%) | `0.998978` / `0.999398` (`top1=True`, Greedy `24/27`) |
+| **Stage 7a-Max** (Roofline-Saturated MXFP8 + P0 Audit Fixes: 0-sync RoPE, 56c Triton, HF32/FP32 Router, PreRouteMX, Adaptive `T≥128` MXFP8 `o_proj`+Shared) | **`5.83 ms` (`36.9x`)** | **`14.43 ms` (`25.4x`)** | **`444.4 tok/s` (1-step `2.25 ms`) / `372.7` (`gen`)** | `22.08 GiB` (-45.7%) | `0.998978` / `0.999342` (`top1=True`, Greedy `24/27`) |
 | **Stage 7b+** (W4A8-MXFP4 MoE + Full MXFP8 + Strided-QKV KVCache) | **`3.96 ms` (`54.3x`)** | **`11.53 ms` (`31.8x`)** | **`433.3 tok/s` (`47.1x`)** | **`12.54 GiB` (-69.2%)** | **`0.998250` / `0.999115` (`top1=True`)** |
 
 ### 2.1.1 Ascend `950PR_9579` Per-Operator Hardware Roofline Saturation Audit (BF16 / MXFP8)
