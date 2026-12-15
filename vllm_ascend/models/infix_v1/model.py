@@ -158,6 +158,8 @@ class InfixV1MoEBlock(nn.Module):
             torch.empty(self.num_experts, self.moe_intermediate_size, self.hidden_size, dtype=torch.bfloat16),
             requires_grad=False,
         )
+        self.w_gate_up_scale: nn.Parameter | None = None
+        self.w_down_scale: nn.Parameter | None = None
 
         self.share_expert = InfixV1MLP(
             hidden_size=self.hidden_size,
@@ -167,6 +169,24 @@ class InfixV1MoEBlock(nn.Module):
             reduce_results=True,
             prefix=f"{prefix}.share_expert",
         )
+
+    def quantize_experts_to_fp8(self) -> None:
+        """Convert loaded BF16 MoE expert weights to per-channel FP8 E4M3 in-place (-50% MoE HBM)."""
+        import torch_npu
+
+        with torch.no_grad():
+            w1_q, w1_s = torch_npu.npu_dynamic_quant(
+                self.w_gate_up.transpose(1, 2).contiguous(),
+                dst_type=torch_npu.float8_e4m3fn,
+            )
+            w2_q, w2_s = torch_npu.npu_dynamic_quant(
+                self.w_down.transpose(1, 2).contiguous(),
+                dst_type=torch_npu.float8_e4m3fn,
+            )
+            self.w_gate_up = nn.Parameter(w1_q.transpose(1, 2).contiguous(), requires_grad=False)
+            self.w_gate_up_scale = nn.Parameter(w1_s.contiguous(), requires_grad=False)
+            self.w_down = nn.Parameter(w2_q.transpose(1, 2).contiguous(), requires_grad=False)
+            self.w_down_scale = nn.Parameter(w2_s.contiguous(), requires_grad=False)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         shared_out = self.share_expert(hidden_states)
@@ -182,6 +202,8 @@ class InfixV1MoEBlock(nn.Module):
             norm_topk_prob=self.norm_topk_prob,
             swiglu_limit=self.swiglu_limit,
             shared_out=shared_out,
+            w_gate_up_scale=self.w_gate_up_scale,
+            w_down_scale=self.w_down_scale,
         )
 
 
@@ -196,7 +218,7 @@ class InfixV1Attention(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        use_triton_qknorm_rope: bool = False,
+        use_triton_qknorm_rope: bool = True,
     ) -> None:
         super().__init__()
         self.layer_idx = layer_idx
