@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -497,25 +498,25 @@ class InfixV1Attention(nn.Module):
             prefix=f"{prefix}.attn",
         )
         if self.v_head_dim != self.head_dim and hasattr(self.attn, "get_kv_cache_spec"):
-            # vllm-ascend's hybrid KV-cache allocator currently requires SWA page
-            # sizes to divide the shared page budget (see worker.py
-            # `_reshape_kv_cache_tensors`).  Plan the cache with the padded V
-            # width so allocation succeeds, while Attention itself still runs
-            # with the true unpadded v_head_dim=128 (AscendAttentionBackendImpl
-            # binds a compact 128-wide V view over the padded buffer).
+            # Keep the true V width (128) in the KV-cache spec, but scale the SWA
+            # block size by 2 (128 -> 256).  InfiX SWA stores (192+128)*8*2 = 5120
+            # bytes/token while FullAttn stores (128+128)*4*2 = 2048 bytes/token;
+            # with SWA block 128 the pages are 655360 vs 262144 bytes (ratio 2.5),
+            # so vLLM pads every FullAttn page to 655360 (wasting 2.5x).  With SWA
+            # block 256 the SWA page is 1310720 = 5 * FullAttn page, and vLLM
+            # instead raises the FullAttn block size 128 -> 640 with zero padding.
+            # Requires vllm_ascend.utils.calc_split_factor to use exact rational
+            # arithmetic: the old float factor (320/192) truncated one K element
+            # off each SWA page and tripped the reshape divisibility assert.
             _orig_get_kv_cache_spec = self.attn.get_kv_cache_spec
-            _head_dim = self.head_dim
-            _v_head_dim = self.v_head_dim
-            _attn_ref = self.attn
 
-            def _uniform_page_kv_cache_spec(vllm_config: Any, _orig=_orig_get_kv_cache_spec) -> Any:
-                _attn_ref.head_size_v = _head_dim
-                try:
-                    return _orig(vllm_config)
-                finally:
-                    _attn_ref.head_size_v = _v_head_dim
+            def _aligned_swa_kv_cache_spec(vllm_config: Any, _orig=_orig_get_kv_cache_spec) -> Any:
+                spec = _orig(vllm_config)
+                if spec is not None:
+                    return replace(spec, block_size=spec.block_size * 2)
+                return spec
 
-            self.attn.get_kv_cache_spec = _uniform_page_kv_cache_spec  # type: ignore[method-assign]
+            self.attn.get_kv_cache_spec = _aligned_swa_kv_cache_spec  # type: ignore[method-assign]
         self.qkv_mx: InfixV1MXFP8Linear | None = None
         self.o_proj_mx: InfixV1MXFP8Linear | None = None
         self.o_proj_adaptive: InfixV1AdaptiveMXFP8Linear | None = None

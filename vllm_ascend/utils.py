@@ -1873,8 +1873,13 @@ def get_rope_dim(vllm_config):
 
 
 def calc_split_factor(num_list: list[int]):
+    from fractions import Fraction
+
     total = sum(num_list)
-    return [total / num for num in num_list]
+    # Return exact rationals: callers compute ``size // factor``.  Float factors
+    # such as 320/192 = 1.6666666666666667 truncate one element off the K cache
+    # allocation, making k_tensor.numel() + v_tensor.numel() < page_size * blocks.
+    return [Fraction(total, num) for num in num_list]
 
 
 # NOTE: The last two dimensions of ND are transferred to NZ
