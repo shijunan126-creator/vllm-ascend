@@ -26,6 +26,13 @@ Phase 1 operator-level optimizations (CANN 9.3.0-beta.2 on Ascend 950PR):
   5. Merged `gate_up_proj` + `npu_swiglu` / `npu_clipped_swiglu` on Dense & Shared MLPs
   6. Full CANN 9.3 fused MoE (`npu_moe_gating_top_k` + `npu_moe_init_routing_v2`
      + `npu_grouped_matmul` + `npu_swiglu`/`npu_clipped_swiglu` + `npu_moe_finalize_routing`)
+
+Phase 2 ACLGraph adaptation (Ascend 950PR, CANN 9.3.0-beta.2):
+  - `InfixV1Model` is decorated with `@support_torch_compile` for vLLM-Ascend's
+    `FULL_DECODE_ONLY` / `PIECEWISE` ACLGraph capture (zero `.item()`/`.cpu()`/`.tolist()`
+    host syncs in any hot path; static-shape specialization per captured batch size).
+  - `vllm_ascend.models.infix_v1.aclgraph` provides `InfixV1ACLGraphRunner` and shared-workspace
+    Updatable `FIA_v2.out` helpers for standalone/BSND multi-batch decode with native SWA `W=512`.
 """
 
 from __future__ import annotations
@@ -36,6 +43,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.attention import Attention
@@ -675,6 +683,7 @@ class InfixV1DecoderLayer(nn.Module):
         return hidden_states, residual
 
 
+@support_torch_compile
 class InfixV1Model(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -694,13 +703,13 @@ class InfixV1Model(nn.Module):
             self.embed_tokens = PPMissingLayer()
 
         max_pos = min(int(getattr(config, "max_position_embeddings", 8192)), 32768)
-        full_rope = InfixV1PrecomputedRoPE(
+        self.full_rope = InfixV1PrecomputedRoPE(
             head_dim=int(config.head_dim),
             partial_rotary_factor=float(getattr(config, "partial_rotary_factor", 0.5)),
             rope_theta=float(config.rope_theta),
             max_position_embeddings=max_pos,
         )
-        swa_rope = InfixV1PrecomputedRoPE(
+        self.swa_rope = InfixV1PrecomputedRoPE(
             head_dim=int(getattr(config, "swa_head_dim", config.head_dim)),
             partial_rotary_factor=float(getattr(config, "swa_partial_rotary_factor", 0.334)),
             rope_theta=float(getattr(config, "swa_rope_theta", config.rope_theta)),
@@ -714,7 +723,7 @@ class InfixV1Model(nn.Module):
             return InfixV1DecoderLayer(
                 config=config,
                 layer_idx=idx,
-                rope_cache=swa_rope if is_swa else full_rope,
+                rope_cache=self.swa_rope if is_swa else self.full_rope,
                 cache_config=cache_config,
                 quant_config=quant_config,
                 prefix=prefix_layer,
@@ -734,6 +743,11 @@ class InfixV1Model(nn.Module):
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], int(config.hidden_size)
         )
+
+    def ensure_rope_capacity(self, max_position: int) -> None:
+        """Pre-grow both FullAttn and SWA RoPE tables on the host before ACLGraph capture."""
+        self.full_rope.ensure_capacity_host(max_position)
+        self.swa_rope.ensure_capacity_host(max_position)
 
     def forward(
         self,

@@ -298,6 +298,7 @@ if _HAS_TRITON:
         EPS: tl.constexpr,
         Q_CHUNK: tl.constexpr,
         WRITE_CACHE: tl.constexpr,
+        BATCH_SEQ_STRIDE: tl.constexpr = 0,
     ):
         """Roofline-saturated 56-core Token-Parallel Strided-QKV `QKNorm + fp32 Partial RoPE + Static KV-Cache`.
 
@@ -343,7 +344,11 @@ if _HAS_TRITON:
                 tl.store(q_out_ptr + out_q + (2 * ROTARY_PAIRS) + tail_offs[None, :], nt)
 
             in_k = tok_qkv + K_OFFSET + kv_h_base[:, None] * HEAD_DIM
-            dst_tok = pos if WRITE_CACHE else tok_id
+            dst_tok = (
+                (tok_id * BATCH_SEQ_STRIDE + pos)
+                if (WRITE_CACHE and BATCH_SEQ_STRIDE > 0)
+                else (pos if WRITE_CACHE else tok_id)
+            )
             out_k = (dst_tok * NUM_KV_HEADS + kv_h_base[:, None]) * HEAD_DIM
             kx0 = tl.load(qkv_ptr + in_k + pairs[None, :]).to(tl.float32)
             kx1 = tl.load(qkv_ptr + in_k + ROTARY_PAIRS + pairs[None, :]).to(tl.float32)
@@ -383,6 +388,7 @@ if _HAS_TRITON:
         EPS: tl.constexpr,
         BLOCK_Q: tl.constexpr,
         WRITE_CACHE: tl.constexpr,
+        BATCH_SEQ_STRIDE: tl.constexpr = 0,
     ):
         """Zero-loop direct-mapped Strided-QKV kernel for small prefill batches (2 <= T <= 15)."""
         pid = tl.program_id(0)
@@ -425,7 +431,11 @@ if _HAS_TRITON:
             kwt = tl.load(kw_ptr + (2 * ROTARY_PAIRS) + tail_offs).to(tl.float32)[None, :]
             kh = tl.arange(0, NUM_KV_HEADS)
             in_k = tok_qkv + K_OFFSET + kh[:, None] * HEAD_DIM
-            dst_tok = pos if WRITE_CACHE else tok_id
+            dst_tok = (
+                (tok_id * BATCH_SEQ_STRIDE + pos)
+                if (WRITE_CACHE and BATCH_SEQ_STRIDE > 0)
+                else (pos if WRITE_CACHE else tok_id)
+            )
             out_k = (dst_tok * NUM_KV_HEADS + kh[:, None]) * HEAD_DIM
             kx0 = tl.load(qkv_ptr + in_k + pairs[None, :]).to(tl.float32)
             kx1 = tl.load(qkv_ptr + in_k + ROTARY_PAIRS + pairs[None, :]).to(tl.float32)
@@ -442,7 +452,11 @@ if _HAS_TRITON:
             vh = tl.arange(0, NUM_KV_HEADS)
             vo = tl.arange(0, V_HEAD_DIM)
             in_v = tok_qkv + V_OFFSET + vh[:, None] * V_HEAD_DIM
-            dst_tok_v = pos if WRITE_CACHE else tok_id
+            dst_tok_v = (
+                (tok_id * BATCH_SEQ_STRIDE + pos)
+                if (WRITE_CACHE and BATCH_SEQ_STRIDE > 0)
+                else (pos if WRITE_CACHE else tok_id)
+            )
             out_v = (dst_tok_v * NUM_KV_HEADS + vh[:, None]) * V_HEAD_DIM
             tl.store(v_out_ptr + out_v + vo[None, :], tl.load(qkv_ptr + in_v + vo[None, :]))
 
@@ -568,13 +582,20 @@ def infix_v1_strided_qkv_qknorm_rope_kvcache(
     eps: float = 1e-5,
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
+    batch_seq_stride: int = 0,
+    q_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Zero-copy Strided-QKV `QKNorm + fp32 Partial RoPE + Direct Static KV-Cache` (Stage 7+).
+    """Zero-copy Strided-QKV `QKNorm + fp32 Partial RoPE + Direct Static KV-Cache` (Stage 7+ / ACLGraph).
 
-    When `k_cache` and `v_cache` are provided (`[1, max_len, Nkv, D]`), K and V are scattered
-    directly at `positions`, avoiding all `.split().contiguous()` and `torch.cat` HBM copies.
+    When `k_cache` and `v_cache` are provided (`[B, max_len, Nkv, D]`):
+      - `batch_seq_stride == 0` (B=1 prefill/decode): scatters K/V directly to slot `pos`.
+      - `batch_seq_stride > 0` (B>=1 batched decode): scatters token `b` directly to
+        `b * batch_seq_stride + pos[b]` inside `[B, max_len, Nkv, D]` BSND KV-caches
+        (100% ACLGraph-capturable, zero host sync).
     """
-    qkv_2d = qkv.reshape(-1, qkv.shape[-1]).contiguous()
+    qkv_2d = qkv.reshape(-1, qkv.shape[-1])
+    if not qkv_2d.is_contiguous():
+        qkv_2d = qkv_2d.contiguous()
     tokens = qkv_2d.shape[0]
     q_size = num_q_heads * head_dim
     k_size = num_kv_heads * head_dim
@@ -583,7 +604,8 @@ def infix_v1_strided_qkv_qknorm_rope_kvcache(
 
     if _HAS_TRITON and qkv_2d.dtype == torch.bfloat16 and tokens > 0:
         rope_cache._ensure_capacity(positions)
-        q_out = torch.empty((tokens, num_q_heads, head_dim), dtype=qkv_2d.dtype, device=qkv_2d.device)
+        if q_out is None:
+            q_out = torch.empty((tokens, num_q_heads, head_dim), dtype=qkv_2d.dtype, device=qkv_2d.device)
         k_dst = (
             k_cache
             if write_cache
@@ -597,7 +619,7 @@ def infix_v1_strided_qkv_qknorm_rope_kvcache(
         rotary_pairs = rope_cache.rotary_dim // 2
         pos_flat = positions.reshape(-1)
         if 1 <= tokens <= 15 and num_q_heads % 8 == 0:
-            bq = 4 if tokens == 1 else 8
+            bq = 4 if tokens == 1 else (8 if tokens <= 4 else 16 if num_q_heads % 16 == 0 else 8)
             grid = (tokens * (num_q_heads // bq + 2),)
             _infix_v1_qknorm_rope_kvcache_small_kernel[grid](
                 qkv_2d,
@@ -620,6 +642,7 @@ def infix_v1_strided_qkv_qknorm_rope_kvcache(
                 EPS=float(eps),
                 BLOCK_Q=bq,
                 WRITE_CACHE=write_cache,
+                BATCH_SEQ_STRIDE=int(batch_seq_stride),
             )
         else:
             q_chunk = 16 if num_q_heads % 16 == 0 else (8 if num_q_heads % 8 == 0 else num_q_heads)
@@ -645,11 +668,12 @@ def infix_v1_strided_qkv_qknorm_rope_kvcache(
                 EPS=float(eps),
                 Q_CHUNK=q_chunk,
                 WRITE_CACHE=write_cache,
+                BATCH_SEQ_STRIDE=int(batch_seq_stride),
             )
         return q_out, k_dst, v_dst
 
     q, k, v = qkv_2d.split([q_size, k_size, v_size], dim=-1)
-    q_out, k_out = infix_v1_qknorm_partial_rope(
+    q_out_calc, k_out = infix_v1_qknorm_partial_rope(
         q.view(tokens, num_q_heads, head_dim),
         k.view(tokens, num_kv_heads, head_dim),
         q_norm_weight,
@@ -659,11 +683,20 @@ def infix_v1_strided_qkv_qknorm_rope_kvcache(
         eps=eps,
         use_triton=False,
     )
+    if q_out is not None:
+        q_out.copy_(q_out_calc.view_as(q_out))
+    else:
+        q_out = q_out_calc
     v_out = v.view(tokens, num_kv_heads, v_head_dim).contiguous()
     if write_cache:
         pos = positions.reshape(-1)
-        k_cache[0, pos] = k_out
-        v_cache[0, pos] = v_out
+        if batch_seq_stride > 0:
+            batch_idx = torch.arange(tokens, device=pos.device, dtype=pos.dtype)
+            k_cache[batch_idx, pos] = k_out
+            v_cache[batch_idx, pos] = v_out
+        else:
+            k_cache[0, pos] = k_out
+            v_cache[0, pos] = v_out
         return q_out, k_cache, v_cache
     return q_out, k_out, v_out
 
@@ -710,6 +743,12 @@ class InfixV1MXFP8Linear(nn.Module):
             self.w_t = nn.Parameter(wq.t().contiguous(), requires_grad=False)
             self.s_t = nn.Parameter(ws.transpose(0, 1).contiguous(), requires_grad=False)
         self._gl_cache: dict[int, torch.Tensor] = {}
+        # Pre-populate common ACLGraph decode batch sizes to avoid cold H2D allocation during capture.
+        if use_1gmm_small_t:
+            dev = self.w_t.device
+            for b in (1, 2, 4, 8, 16, 32):
+                if b <= small_t_thresh:
+                    self._gl_cache[b] = torch.tensor([b], dtype=torch.int64, device=dev)
 
     def _get_gl(self, t: int, device: torch.device) -> torch.Tensor:
         g = self._gl_cache.get(t)

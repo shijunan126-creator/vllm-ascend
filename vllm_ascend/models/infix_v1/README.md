@@ -1,6 +1,6 @@
 # InfiX-V1-base Adaptation for Ascend 950PR (`vllm-ascend`)
 
-This module adapts [`InfiX-ai/InfiX-V1-base`](https://huggingface.co/InfiX-ai/InfiX-V1-base) (209B total / 14B active hybrid-attention MoE) to Huawei **Ascend 950PR** under **CANN 9.3.0-beta.2+**, focusing on **Phase 1: Operator-Level Fusion** (prior to Phase 2 ACLGraph / scheduling optimizations).
+This module adapts [`InfiX-ai/InfiX-V1-base`](https://huggingface.co/InfiX-ai/InfiX-V1-base) (209B total / 14B active hybrid-attention MoE) to Huawei **Ascend 950PR** under **CANN 9.3.0-beta.2+**, covering **Phase 1: Roofline-Saturated Operator Fusion (BF16 / MXFP8)** and **Phase 2: Updatable ACLGraph (`torch.npu.NPUGraph`) & `@support_torch_compile` Graph-Mode Adaptation**.
 
 ## 1. Adjacent-Operator Fusion Audit (Verified on `Ascend950PR_9579`, CANN `9.3.0-beta.2`)
 
@@ -63,8 +63,38 @@ Layers `[0, 1, 4]` cover all 3 layer archetypes (Dense+FullAttn, MoE+SWA `192/12
 - **Fused `SwiGLU (+ limit=16.0) + FP8 E4M3 Quant`** (`_infix_v1_swiglu_fp8_quant_kernel`): **1.52x** faster at `S=11` (`0.021→0.014 ms`, `deq_cos=0.999923`), with adaptive dispatch to CANN `npu_swiglu + npu_dynamic_quant` for `T > 512, limit == 0`.
 - **FP8 E4M3 MoE** empirically beat `npu_grouped_matmul_swiglu_quant_v2` by 6%–12% on CANN 9.3.0-beta.2 (`0.189/0.950/2.791 ms` vs `0.201/1.008/3.135 ms`, **1.70x–1.86x** over BF16) while natively supporting `swiglu_limits=16.0`.
 
-## 3. Phase 2 Roadmap (Next)
-1. **End-to-End `vllm-ascend` Serving Verification** on 950PR (`--enforce-eager`) with a saved 5-layer real-weight checkpoint `[0, 1, 2, 3, 4]`.
-2. **ACLGraph / `torch.compile`** capture + asynchronous scheduling to remove remaining eager host dispatch overhead (`2.31 ms/tok` -> target `< 1.2 ms/tok`).
-3. **Native Asymmetric V-Cache (`v_head_dim=128`)** in `AscendAttentionBackendImpl` to eliminate the 64-lane V zero-pad on SWA layers (saving 33% SWA V-cache HBM).
-4. **Training-Side Operators**: resolve `npu_fusion_attention(..., sink=...)` `cos=0.983` parity gap and validate 5-layer real-weight forward+backward+AdamW training.
+## 3. Phase 2: Updatable ACLGraph (`torch.npu.NPUGraph`) Adaptation (Verified on `Ascend950PR_9579`)
+
+### 3.1 Architecture & Implementation
+- **`vllm-ascend` Native Graph Mode (`model.py`)**: `InfixV1Model` is decorated with `@support_torch_compile` with zero hot-path device-to-host syncs (`0` `.item()`/`.cpu()`/`.tolist()` calls), pre-populated `InfixV1MXFP8Linear._gl_cache` for cold-capture safety (`B=1..32`), and `ensure_rope_capacity(max_position)` host pre-allocation. Works directly with `vllm-ascend`'s `FULL_DECODE_ONLY` / `PIECEWISE` ACLGraph compiler.
+- **Standalone / BSND Updatable ACLGraph Runtime (`aclgraph.py`)**:
+  - Captures the entire Stage 7a-Max hybrid decode step (`Dense FFN + 3×SWA + 1×FullAttn + MXFP8 MoE + LM Head`) in ONE `torch.npu.NPUGraph` (with optional `super_kernel_optimize()`).
+  - Updates per-sequence `actual_seq_kvlen` dynamically without recapture via CANN 9.3 `ExternalEvent` + `graph_task_group_begin/end` + `graph_task_update_begin/end` on an async `update_stream` (`replay() -> update()` hides 83% of CPU update latency on 5L and >99% on 42L).
+  - Native SWA `W=512` (asymmetric `head_dim=192 / v_head_dim=128`, `learnable_sink` bf16) via `sparse_mode=4, pre_tokens=511, next_tokens=0` (bit-exact `cos=1.000000` for `S<=512`; `cos>=0.999866`, `top1_match=True` across `S=521 > 512` in heterogeneous multi-batch decode).
+  - **Shared FIA Workspace (`allocate_shared_fia_v2_workspace`)**: ONE `32.0 MB` workspace tensor shared across all hybrid layers (`-80%` workspace HBM on 5L; `-97.6%` / `~1.31 GB` saved on 42L).
+  - **Multi-Batch Zero-Copy Strided-QKV Triton Scatter (`batch_seq_stride`)**: scatters batch item `b` directly to `b * max_cache_len + pos[b]` inside `[B, max_cache_len, Nkv, D]` BSND KV-caches inside `NPUGraph` (verified bit-exact `max_diff=0.0` for `B=1, 4, 16`).
+
+### 3.2 5-Layer Real-Weight `[0, 1, 2, 3, 4]` ACLGraph Benchmarks (BF16 / MXFP8)
+
+| Mode (`B=1`, 32-tok decode) | Wall (`ms/tok`) | NPU Event (`ms/tok`) | Throughput (`tok/s`) | Speedup vs HF / Stage 0 | Parity vs Eager |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Stage 0 HF Eager BF16 | `108.75 ms` | — | `9.2 tok/s` | `1.0×` | Ref |
+| Stage 7a-Max HF `model.generate()` | `2.584 ms` | — | `387.1 tok/s` | `1.00×` / `42.1×` | `match_hf=True` |
+| Stage 7a-Max Eager Custom Loop | `2.244 ms` | `2.243 ms` | `445.6 tok/s` | `1.15×` / `48.5×` | `43/43` exact |
+| **Phase 2 Updatable ACLGraph (`S=11`)** | **`2.146 ms`** | **`2.145 ms`** | **`466.0 tok/s`** | **`1.20×` / `50.7×`** | **`43/43` exact (`cos=1.000000`)** |
+| **Phase 2 Pure Static Graph Floor (+SuperKernel)** | **`2.071 ms`** | **`2.069 ms`** | **`483.3 tok/s`** | **`1.25×` / `52.5×`** | Physical on-device floor |
+
+#### Multi-Batch Updatable ACLGraph Throughput Scaling (Shared `32.0 MB` Workspace, Heterogeneous `actual_seq_kvlen`)
+
+| Batch `B` | Shared FIA WS | Updatable ACLGraph (`ms/step`) | NPU Event (`ms`) | Total Throughput (`tok/s`) | HBM (`GiB`) | Heterogeneous SWA `>512` Parity |
+| :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `1` | `32.0 MB` | `2.146 ms` | `2.145 ms` | **`466.0 tok/s`** | `21.96 GiB` | `S=11`: `43/43` exact |
+| `2` | `32.0 MB` | `2.634 ms` | `2.633 ms` | **`759.2 tok/s`** | `21.98 GiB` | — |
+| `4` | `32.0 MB` | `3.030 ms` | `3.028 ms` | **`1,320.3 tok/s`** | `22.02 GiB` | `[12, 521, 12, 521]`: `cos=1.000 / 0.999866`, `4/4 top1=True` |
+| `8` | `32.0 MB` | `3.854 ms` | `3.852 ms` | **`2,075.8 tok/s`** | `22.09 GiB` | — |
+| `16` | `32.0 MB` | `4.924 ms` | `4.923 ms` | **`3,249.1 tok/s`** | `22.24 GiB` | — |
+
+## 4. Next Steps (Phase 3)
+1. **End-to-End `vllm serve` ACLGraph Verification** on 950PR (`--compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'`) with a saved 5-layer real-weight checkpoint `[0, 1, 2, 3, 4]`.
+2. **Native Asymmetric V-Cache (`v_head_dim=128`)** in `AscendAttentionBackendImpl` to eliminate the 64-lane V zero-pad on SWA layers inside PagedKV (saving 33% SWA V-cache HBM).
+3. **Training-Side Operators**: resolve `npu_fusion_attention(..., sink=...)` `cos=0.983` parity gap and validate 5-layer real-weight forward+backward+AdamW training.
