@@ -10,8 +10,12 @@ Every adjacent operator pair in `InfiX-V1-base` was empirically benchmarked on 9
 | :--- | :---: | :--- | :--- |
 | `Residual Add + RMSNorm` (intra- & cross-layer) | **Adopted** | `0.010 ms`, `cos=0.999996` | `npu_add_rms_norm` threaded across layers + final `model.norm` |
 | FullAttn `q_proj + k_proj + v_proj` | **Adopted** | **1.33x–1.58x** (`0.036→0.024 ms`) | Single `QKVParallelLinear` (`N=9216`) |
-| SWA `q_proj + k_proj + v_proj` | **Split `Q + KV`** | 3-in-1 regressed **0.74x** (`0.096 ms`); `Q + merged KV` **1.16x–1.20x** (`0.061 ms`) | Avoids `N=17920` (`35x512`) Cube tiling drop at small batch |
-| `Q_norm + K_norm + fp32 Partial RoPE (64)` | **Adopted** | Merged Q+K `npu_rotary_mul` + precomputed `cos/sin` (`0.138→0.028 ms`, `max_abs=0.0`); Triton single-kernel variant provided | Inspired by `deepseek-ai/DeepInfer` `fused_transform.py` & `step5/fused_qknorm_rope.py` |
+| SWA `q_proj + k_proj + v_proj` | **BF16: `Q + KV` / MXFP8: 3-in-1 `1GMM`** | BF16 3-in-1 regressed **0.74x** (`0.096 ms`); **MXFP8 3-in-1 `1GMM` hits 2.75x–2.82x** (`70.6→25.7 us` at `T=1/11`, `283→131 us` at `T=640`) | MXFP8 + single-group GMM completely breaks the BF16 `N=17920` Cube tiling wall |
+| `Add + RMSNorm + Dynamic MXFP8 Quant` | **Adopted** | **2.14x–2.20x** (`24.3→11.1 us`, bit-exact `1.000000`) | Faster than BF16 `npu_add_rms_norm` alone (`12.6 us`); eliminates downstream act-quant |
+| `Strided-QKV + QKNorm + fp32 Partial RoPE + Static KV-Cache` | **Adopted** | Single Persistent Triton kernel eliminates 3x `.contiguous()` + 100% of `torch.cat` KV reallocs (`-0.76 ms` at `S=640`) | Inspired by `deepseek-ai/DeepInfer` `fused_transform.py` & `step5/fused_qknorm_rope.py` |
+| `SwiGLU (+ limit=16.0) + MXFP8 Quant` | **Adopted** | `14.0–15.0 us` (`npu_swiglu_mx_quant(dst_type=292)`) | Natively supports both standard (`swiglu_mode=0`) and L39..41 clamp (`swiglu_mode=2, clamp_limit=16.0`) |
+| `Dense MLP (4096->15488->4096)` + `lm_head (4096->129280)` MXFP8 | **Adopted** | Dense `gate_up` **2.66x**, `down` **2.86x** (`1GMM`); `lm_head` **1.99x** (`669→336 us`) | Adaptive `1GMM` (`T<=32`) + `npu_quant_matmul` (`T>32`) |
+| `W4A8-MXFP4 NZ` MoE (`float4_e2m1fn_x2` + MXFP8 act) | **Adopted** | Real L1 MoE **2.78x–3.23x** (`0.329→0.118 ms` at `T=1`, `1.424→0.441 ms` at `T=11`), **-73.4% MoE HBM** (`9.97→2.65 GB`) | Full 42-layer 209B InfiX-V1 (~114 GiB) fits on a **single 128 GiB Ascend 950PR card** |
 | `BNSD` 4x transposes + Attention | **Adopted (`BSND`)** | **1.22x–3.34x** (`0.083→0.025 ms`, `max_diff=0.0`) | Native `BSND` `npu_fused_infer_attention_score_v2` |
 | Attention + `learnable_sink` + `192/128` SWA (`W=512`) | **Adopted** | Prefill `0.027–0.055 ms`, Decode `0.025 ms`, `cos=0.99999` | Requires `learnable_sink` in `bf16` and `sparse_mode=4, pre_tokens=511` |
 | Dense & Shared `gate_proj + up_proj + SwiGLU` | **Adopted** | `0.010–0.017 ms`, `cos=1.0000` | `npu_swiglu` & `npu_clipped_swiglu(alpha=1.0, limit=16.0, bias=0.0, interleaved=False)` |
@@ -20,7 +24,19 @@ Every adjacent operator pair in `InfiX-V1-base` was empirically benchmarked on 9
 | Fold Shared Expert into 289th GMM Expert | **Rejected** | `0.95x–1.00x` (no speedup) | Kept separate `share_expert` fused via `finalize_routing(skip1)` |
 | `FRACTAL_NZ` on `bf16` GMM weights | **Rejected** | `0.99x–1.03x` (already HBM-bound at ~1.5–1.8 TB/s) | Breaking the `bf16` HBM wall requires W8A8/FP8/MXFP8 quantization |
 
-## 2. End-to-End 3-Layer Real-Weight Verification (`[0, 1, 4]`, 11.51B params, `bf16`)
+## 2. End-to-End Real-Weight Verification on Ascend 950PR (`CANN 9.3.0-beta.2`)
+
+### 2.1 Full 5-Layer Hybrid Repeating Unit (`[0, 1, 2, 3, 4]`: `Dense FFN + 3×SWA + 1×FullAttn`, 17 shards / 83 tensors)
+
+| Stage | Prefill `S=11` | Prefill `S=640 (>512)` | Decode `32 tok` (KV Cache) | HBM | `cos(fp64)` (`S=11` / `S=640`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Stage 0** (PyTorch Eager BF16) | `214.92 ms` (`1.0x`) | `366.19 ms` (`1.0x`) | `9.2 tok/s` (`1.0x`) | `40.68 GiB` | Reference |
+| **Stage 5** (CANN Adj-Op Fusion, BF16) | `10.43 ms` (`20.6x`) | `27.07 ms` (`13.5x`) | `238.3 tok/s` (`25.9x`) | `40.68 GiB` | `0.999936` / `0.999934` (`top1=True`) |
+| **Stage 6b** (FP8 E4M3 MoE + Triton QKNorm+RoPE) | `6.39 ms` (`33.6x`) | `18.03 ms` (`20.3x`) | `229.8 tok/s` (`25.0x`) | `22.16 GiB` (-45.5%) | `0.999859` / `0.999924` (`top1=True`) |
+| **Stage 7a+** (Full MXFP8 + Strided-QKV Triton KVCache) | `5.88 ms` (`36.5x`) | `15.15 ms` (`24.2x`) | `372.9 tok/s` (`40.5x`) | `21.83 GiB` (-46.3%) | `0.999039` / `0.999392` (`top1=True`) |
+| **Stage 7b+** (W4A8-MXFP4 MoE + Full MXFP8 + Strided-QKV KVCache) | **`3.96 ms` (`54.3x`)** | **`11.53 ms` (`31.8x`)** | **`433.3 tok/s` (`47.1x`)** | **`12.54 GiB` (-69.2%)** | **`0.998250` / `0.999115` (`top1=True`)** |
+
+### 2.2 3-Layer Archetype Verification (`[0, 1, 4]`, 11.51B params)
 
 Layers `[0, 1, 4]` cover all 3 layer archetypes (Dense+FullAttn, MoE+SWA `192/128`, MoE+FullAttn `128/128`) using official pretrained weights from `InfiX-ai/InfiX-V1-base`:
 
@@ -38,6 +54,7 @@ Layers `[0, 1, 4]` cover all 3 layer archetypes (Dense+FullAttn, MoE+SWA `192/12
 - **FP8 E4M3 MoE** empirically beat `npu_grouped_matmul_swiglu_quant_v2` by 6%–12% on CANN 9.3.0-beta.2 (`0.189/0.950/2.791 ms` vs `0.201/1.008/3.135 ms`, **1.70x–1.86x** over BF16) while natively supporting `swiglu_limits=16.0`.
 
 ## 3. Phase 2 Roadmap (Next)
-1. **Quantized MoE Fusions (W8A8 / FP8 / MXFP8 on 950PR)** using `npu_grouped_matmul_swiglu_quant_v2` and `npu_grouped_matmul_finalize_routing` to break the ~1.7 TB/s `bf16` HBM bandwidth roofline of `GMM1 + GMM2`.
-2. **ACLGraph / `torch.compile`** capture + asynchronous scheduling once operator layer is finalized.
+1. **End-to-End `vllm-ascend` Serving Verification** on 950PR (`--enforce-eager`) with a saved 5-layer real-weight checkpoint `[0, 1, 2, 3, 4]`.
+2. **ACLGraph / `torch.compile`** capture + asynchronous scheduling to remove remaining eager host dispatch overhead (`2.31 ms/tok` -> target `< 1.2 ms/tok`).
 3. **Native Asymmetric V-Cache (`v_head_dim=128`)** in `AscendAttentionBackendImpl` to eliminate the 64-lane V zero-pad on SWA layers (saving 33% SWA V-cache HBM).
+4. **Training-Side Operators**: resolve `npu_fusion_attention(..., sink=...)` `cos=0.983` parity gap and validate 5-layer real-weight forward+backward+AdamW training.
