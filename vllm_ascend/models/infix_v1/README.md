@@ -126,6 +126,8 @@ Verified end-to-end on Ascend 950PR (`/workspace/venv-vllm`, `vllm==0.30.0`, `vl
 
 **Bubble note**: The unprofiled ACLGraph TPOT (`2.029 ms`) is within `~6.5 µs` (`0.3%`) of the profiled NPU busy time (`2.0225 ms`). The `119 µs` Layer-0 `FIA_v2` `MEM_WAIT` and `45.5 µs` inter-step gaps appear only while torch.profiler is active (it slows the host-side async task-update/engine steps); vLLM's async scheduling hides them in the unprofiled steady state. Both are fixed per-step overheads, so at 42 layers (~15–20 ms/step) even the profiled values are `<1%` of the period.
 
+> **Post true-V-cache note**: after the 128-wide SWA V cache / aligned-block change (`3ef701f`), unprofiled ACLGraph B=1 TPOT remains `2.033–2.040 ms`, while Eager varies `3.6–4.0 ms` due to host jitter; the profiled columns above were captured before that KV-layout change.
+
 ## 4. Next Steps (Phase 3)
 1. **Multi-Card TP=8 / EP=8 Scaling** on full 42-layer 209B InfiX-V1-base weights (quantized `w4a8_mxfp4` or TP=8 MXFP8).
 2. **Scheduler granularity trade-off**: the aligned SWA/Full block sizes `[640, 256, 256]` raise the scheduler LCM block from 384 to 1280. V-cache V padding is gone; for many short concurrent requests consider vLLM's block-outermost packed layout (heterogeneous pages without padding) or a model with less extreme page ratios.
