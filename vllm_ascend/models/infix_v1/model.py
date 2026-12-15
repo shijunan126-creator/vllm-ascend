@@ -64,10 +64,15 @@ from vllm.model_executor.models.utils import (
 from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.models.infix_v1.ops import (
+    InfixV1AdaptiveMXFP8Linear,
+    InfixV1MXFP8Linear,
     InfixV1PrecomputedRoPE,
+    infix_v1_add_rms_norm_dynamic_mx_quant,
     infix_v1_fused_moe_forward,
     infix_v1_qknorm_partial_rope,
+    infix_v1_strided_qkv_qknorm_rope_kvcache,
     infix_v1_swiglu,
+    infix_v1_swiglu_mx_quant,
 )
 
 
@@ -107,8 +112,58 @@ class InfixV1MLP(nn.Module):
             reduce_results=reduce_results,
             prefix=f"{prefix}.down_proj",
         )
+        self.mxfp8_mode: str = "off"  # "off" | "always" (Dense L0) | "adaptive" (Shared Expert T>=128)
+        self.mxfp8_adaptive_thresh: int = 128
+        self.gate_up_mx: InfixV1MXFP8Linear | None = None
+        self.down_mx: InfixV1MXFP8Linear | None = None
+
+    def enable_mxfp8(
+        self,
+        mode: str = "always",
+        *,
+        small_t_thresh_gu: int = 4,
+        small_t_thresh_down: int = 16,
+        adaptive_thresh: int = 128,
+    ) -> None:
+        """Enable Stage 7 MXFP8 MLP (`always` for Dense L0; `adaptive` at T>=128 for Shared Expert)."""
+        assert mode in ("always", "adaptive")
+        self.mxfp8_mode = mode
+        self.mxfp8_adaptive_thresh = int(adaptive_thresh)
+        use_1gmm = mode == "always"
+        self.gate_up_mx = InfixV1MXFP8Linear(
+            self.gate_up_proj.weight.data,
+            use_1gmm_small_t=use_1gmm,
+            small_t_thresh=small_t_thresh_gu,
+        )
+        self.down_mx = InfixV1MXFP8Linear(
+            self.down_proj.weight.data,
+            use_1gmm_small_t=use_1gmm,
+            small_t_thresh=small_t_thresh_down,
+        )
+
+    def forward_prequant(
+        self,
+        x_q: torch.Tensor,
+        x_s: torch.Tensor,
+        orig_shape: tuple[int, ...],
+    ) -> torch.Tensor:
+        assert self.gate_up_mx is not None and self.down_mx is not None
+        gu = self.gate_up_mx.forward_prequant(x_q, x_s, orig_shape)
+        gu_2d = gu.reshape(-1, gu.shape[-1])
+        act_q, act_s = infix_v1_swiglu_mx_quant(gu_2d, limit=self.swiglu_limit)
+        return self.down_mx.forward_prequant(act_q, act_s, orig_shape)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.mxfp8_mode == "always" and self.gate_up_mx is not None and self.down_mx is not None:
+            gu = self.gate_up_mx(x)
+            act_q, act_s = infix_v1_swiglu_mx_quant(gu.reshape(-1, gu.shape[-1]), limit=self.swiglu_limit)
+            return self.down_mx.forward_prequant(act_q, act_s, x.shape)
+        if self.mxfp8_mode == "adaptive" and self.gate_up_mx is not None and self.down_mx is not None:
+            num_tokens = x.numel() // x.shape[-1]
+            if num_tokens >= self.mxfp8_adaptive_thresh:
+                gu = self.gate_up_mx(x)
+                act_q, act_s = infix_v1_swiglu_mx_quant(gu.reshape(-1, gu.shape[-1]), limit=self.swiglu_limit)
+                return self.down_mx.forward_prequant(act_q, act_s, x.shape)
         gu, _ = self.gate_up_proj(x)
         act = infix_v1_swiglu(gu, limit=self.swiglu_limit)
         out, _ = self.down_proj(act)
@@ -161,6 +216,7 @@ class InfixV1MoEBlock(nn.Module):
         self.w_gate_up_scale: nn.Parameter | None = None
         self.w_down_scale: nn.Parameter | None = None
         self.moe_quant_mode: str = "bf16"
+        self.router_precision: str = "hf32"  # "hf32" (default, 3.47x @ T=640) or "fp32" exact fallback
         self._gate_weight_t: torch.Tensor | None = None
         self._w_gate_up_view: torch.Tensor | None = None
         self._w_gate_up_scale_view: torch.Tensor | None = None
@@ -282,6 +338,7 @@ class InfixV1MoEBlock(nn.Module):
             w_down_scale=self._w_down_scale_view if self._w_down_scale_view is not None else self.w_down_scale,
             quant_mode=self.moe_quant_mode,
             gate_weight_t=self._gate_weight_t,
+            router_precision=self.router_precision,
         )
 
 
@@ -394,9 +451,83 @@ class InfixV1Attention(nn.Module):
             sinks=self.softmax_offset,
             prefix=f"{prefix}.attn",
         )
+        self.qkv_mx: InfixV1MXFP8Linear | None = None
+        self.o_proj_adaptive: InfixV1AdaptiveMXFP8Linear | None = None
+
+    def enable_mxfp8(self, adaptive_o_proj: bool = True, adaptive_thresh: int = 128) -> None:
+        """Enable Stage 7a-Max 3-in-1 MXFP8 QKV (1GMM/QMM) + Strided-QKV Triton + Adaptive MXFP8 o_proj."""
+        if self.qkv_proj is not None:
+            w_qkv = self.qkv_proj.weight.data
+        else:
+            assert self.q_proj is not None and self.kv_proj is not None
+            w_qkv = torch.cat([self.q_proj.weight.data, self.kv_proj.weight.data], dim=0)
+        self.qkv_mx = InfixV1MXFP8Linear(w_qkv, use_1gmm_small_t=True, small_t_thresh=32)
+        if adaptive_o_proj and get_tensor_model_parallel_world_size() == 1:
+            self.o_proj_adaptive = InfixV1AdaptiveMXFP8Linear(self.o_proj, mxfp8_thresh=adaptive_thresh)
+
+    def _finish_attn_and_o_proj(
+        self,
+        num_tokens: int,
+        q_3d: torch.Tensor,
+        k_3d: torch.Tensor,
+        v_3d: torch.Tensor,
+    ) -> torch.Tensor:
+        q_flat = q_3d.reshape(num_tokens, -1)
+        k_flat = k_3d.reshape(num_tokens, -1)
+        if self.v_head_dim != self.head_dim:
+            v_padded = F.pad(v_3d, (0, self.head_dim - self.v_head_dim))
+            attn_out = self.attn(q_flat, k_flat, v_padded.reshape(num_tokens, -1))
+            attn_out = attn_out.view(num_tokens, self.num_heads, self.head_dim)[..., : self.v_head_dim]
+            attn_out = attn_out.reshape(num_tokens, self.num_heads * self.v_head_dim)
+        else:
+            attn_out = self.attn(q_flat, k_flat, v_3d.reshape(num_tokens, -1))
+        if self.o_proj_adaptive is not None:
+            return self.o_proj_adaptive(attn_out)
+        output, _ = self.o_proj(attn_out)
+        return output
+
+    def forward_prequant(
+        self,
+        positions: torch.Tensor,
+        x_q: torch.Tensor,
+        x_s: torch.Tensor,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        """Stage 7a-Max pre-quantized path: fused AddRMSNormDynMXQuant -> 3-in-1 MXFP8 QKV -> Strided-QKV Triton."""
+        assert self.qkv_mx is not None
+        qkv = self.qkv_mx.forward_prequant(x_q, x_s, (num_tokens, self.hidden_size))
+        q_3d, k_3d, v_3d = infix_v1_strided_qkv_qknorm_rope_kvcache(
+            qkv,
+            self.q_norm_weight,
+            self.k_norm_weight,
+            self.rope_cache,
+            positions,
+            num_q_heads=self.num_heads,
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            v_head_dim=self.v_head_dim,
+            eps=self.rms_norm_eps,
+        )
+        return self._finish_attn_and_o_proj(num_tokens, q_3d, k_3d, v_3d)
 
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens = hidden_states.shape[0]
+        if self.qkv_mx is not None:
+            qkv = self.qkv_mx(hidden_states)
+            q_3d, k_3d, v_3d = infix_v1_strided_qkv_qknorm_rope_kvcache(
+                qkv,
+                self.q_norm_weight,
+                self.k_norm_weight,
+                self.rope_cache,
+                positions,
+                num_q_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                v_head_dim=self.v_head_dim,
+                eps=self.rms_norm_eps,
+            )
+            return self._finish_attn_and_o_proj(num_tokens, q_3d, k_3d, v_3d)
+
         if self.qkv_proj is not None:
             qkv, _ = self.qkv_proj(hidden_states)
             q, k, v = qkv.split([self.q_size, self.k_size, self.v_size], dim=-1)
@@ -419,24 +550,8 @@ class InfixV1Attention(nn.Module):
             eps=self.rms_norm_eps,
             use_triton=self.use_triton_qknorm_rope,
         )
-
-        q_flat = q_3d.reshape(num_tokens, -1)
-        k_flat = k_3d.reshape(num_tokens, -1)
-
-        # Standard vLLM PagedAttention assumes k_dim == v_dim == head_dim.
-        # For SWA layers (head_dim=192, v_head_dim=128), zero-pad V on the last
-        # 64 lanes and slice the attention output back to v_head_dim=128.
-        if self.v_head_dim != self.head_dim:
-            v_3d = v.view(num_tokens, self.num_kv_heads, self.v_head_dim)
-            v_padded = F.pad(v_3d, (0, self.head_dim - self.v_head_dim))
-            attn_out = self.attn(q_flat, k_flat, v_padded.reshape(num_tokens, -1))
-            attn_out = attn_out.view(num_tokens, self.num_heads, self.head_dim)[..., : self.v_head_dim]
-            attn_out = attn_out.reshape(num_tokens, self.num_heads * self.v_head_dim)
-        else:
-            attn_out = self.attn(q_flat, k_flat, v)
-
-        output, _ = self.o_proj(attn_out)
-        return output
+        v_3d = v.view(num_tokens, self.num_kv_heads, self.v_head_dim)
+        return self._finish_attn_and_o_proj(num_tokens, q_3d, k_3d, v_3d)
 
 
 class InfixV1DecoderLayer(nn.Module):
@@ -488,12 +603,60 @@ class InfixV1DecoderLayer(nn.Module):
             )
             self.moe = None
 
+        self.rms_norm_eps = float(config.rms_norm_eps)
+        self.use_stage7_mxfp8: bool = False
+
+    def enable_stage7_mxfp8(
+        self,
+        *,
+        moe_mode: str = "mxfp8",
+        adaptive_o_shared: bool = True,
+        adaptive_thresh: int = 128,
+        router_precision: str = "hf32",
+    ) -> None:
+        """Wire all Stage 7a-Max Roofline-saturated MXFP8 ops into this decoder layer."""
+        self.self_attn.enable_mxfp8(adaptive_o_proj=adaptive_o_shared, adaptive_thresh=adaptive_thresh)
+        if self.is_moe_layer:
+            assert self.moe is not None
+            self.moe.router_precision = router_precision
+            self.moe.quantize_experts(mode=moe_mode)
+            if adaptive_o_shared and get_tensor_model_parallel_world_size() == 1:
+                self.moe.share_expert.enable_mxfp8(mode="adaptive", adaptive_thresh=adaptive_thresh)
+        else:
+            assert self.mlp is not None
+            self.mlp.enable_mxfp8(mode="always")
+        self.use_stage7_mxfp8 = True
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.use_stage7_mxfp8:
+            num_tokens = hidden_states.shape[0]
+            x_q, x_s, residual = infix_v1_add_rms_norm_dynamic_mx_quant(
+                hidden_states,
+                self.input_layernorm.weight,
+                residual,
+                eps=self.rms_norm_eps,
+            )
+            attn_out = self.self_attn.forward_prequant(positions, x_q, x_s, num_tokens)
+            if self.is_moe_layer:
+                assert self.moe is not None
+                hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
+                hidden_states = self.moe(hidden_states)
+            else:
+                assert self.mlp is not None
+                n2_q, n2_s, residual = infix_v1_add_rms_norm_dynamic_mx_quant(
+                    attn_out,
+                    self.post_attention_layernorm.weight,
+                    residual,
+                    eps=self.rms_norm_eps,
+                )
+                hidden_states = self.mlp.forward_prequant(n2_q, n2_s, attn_out.shape)
+            return hidden_states, residual
+
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
@@ -617,6 +780,27 @@ class AscendInfixV1ForCausalLM(nn.Module, SupportsPP):
         else:
             self.lm_head = PPMissingLayer()
         self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
+        self.lm_head_mx: InfixV1MXFP8Linear | None = None
+
+    def enable_stage7_mxfp8(
+        self,
+        *,
+        moe_mode: str = "mxfp8",
+        adaptive_o_shared: bool = True,
+        adaptive_thresh: int = 128,
+        router_precision: str = "hf32",
+        mxfp8_lm_head: bool = True,
+    ) -> None:
+        """Activate full Stage 7a-Max Roofline-saturated MXFP8 serving path across all layers & lm_head."""
+        for layer in self.model.layers[self.model.start_layer : self.model.end_layer]:
+            layer.enable_stage7_mxfp8(
+                moe_mode=moe_mode,
+                adaptive_o_shared=adaptive_o_shared,
+                adaptive_thresh=adaptive_thresh,
+                router_precision=router_precision,
+            )
+        if mxfp8_lm_head and get_pp_group().is_last_rank and get_tensor_model_parallel_world_size() == 1:
+            self.lm_head_mx = InfixV1MXFP8Linear(self.lm_head.weight.data, use_1gmm_small_t=False)
 
     def forward(
         self,
@@ -628,6 +812,8 @@ class AscendInfixV1ForCausalLM(nn.Module, SupportsPP):
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        if self.lm_head_mx is not None:
+            return self.lm_head_mx(hidden_states)
         return self.logits_processor(self.lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
