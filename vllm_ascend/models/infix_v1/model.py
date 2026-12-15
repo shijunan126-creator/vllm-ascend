@@ -77,6 +77,7 @@ from vllm_ascend.models.infix_v1.ops import (
     InfixV1MXFP8Linear,
     InfixV1PrecomputedRoPE,
     infix_v1_adaptive_mxfp8_mlp,
+    infix_v1_add_rms_norm,
     infix_v1_add_rms_norm_dynamic_mx_quant,
     infix_v1_fused_moe_forward,
     infix_v1_qknorm_partial_rope,
@@ -490,6 +491,7 @@ class InfixV1Attention(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             per_layer_sliding_window=self.sliding_window,
+            v_head_size=self.v_head_dim,
             sinks=self.softmax_offset,
             prefix=f"{prefix}.attn",
         )
@@ -699,7 +701,9 @@ class InfixV1DecoderLayer(nn.Module):
             attn_out = self.self_attn.forward_prequant(positions, x_q, x_s, num_tokens)
             if self.is_moe_layer:
                 assert self.moe is not None
-                hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
+                hidden_states, residual = infix_v1_add_rms_norm(
+                    attn_out, self.post_attention_layernorm.weight, residual, eps=self.rms_norm_eps
+                )
                 hidden_states = self.moe(hidden_states)
             else:
                 assert self.mlp is not None
@@ -730,7 +734,14 @@ class InfixV1DecoderLayer(nn.Module):
         return hidden_states, residual
 
 
-@support_torch_compile
+@support_torch_compile(
+    dynamic_arg_dims={
+        "input_ids": 0,
+        "positions": -1,
+        "intermediate_tensors": 0,
+        "inputs_embeds": 0,
+    }
+)
 class InfixV1Model(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -769,8 +780,8 @@ class InfixV1Model(nn.Module):
         )
         layer_types = getattr(config, "layer_types", None) or []
 
-        def _make_layer(prefix_layer: str) -> InfixV1DecoderLayer:
-            idx = int(prefix_layer.rsplit(".", 1)[-1])
+        def _make_layer(prefix: str) -> InfixV1DecoderLayer:
+            idx = int(prefix.rsplit(".", 1)[-1])
             is_swa = 0 <= idx < len(layer_types) and layer_types[idx] == "sliding_attention"
             return InfixV1DecoderLayer(
                 config=config,
@@ -778,7 +789,7 @@ class InfixV1Model(nn.Module):
                 rope_cache=self.swa_rope if is_swa else self.full_rope,
                 cache_config=cache_config,
                 quant_config=quant_config,
-                prefix=prefix_layer,
+                prefix=prefix,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
@@ -801,6 +812,9 @@ class InfixV1Model(nn.Module):
         self.full_rope.ensure_capacity_host(max_position)
         self.swa_rope.ensure_capacity_host(max_position)
 
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.embed_tokens(input_ids)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -822,7 +836,9 @@ class InfixV1Model(nn.Module):
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"hidden_states": hidden_states, "residual": residual})
 
-        hidden_states, _ = self.norm(hidden_states, residual)
+        hidden_states, _ = infix_v1_add_rms_norm(
+            hidden_states, self.norm.weight, residual, eps=float(self.config.rms_norm_eps)
+        )
         return hidden_states
 
 
@@ -907,6 +923,9 @@ class AscendInfixV1ForCausalLM(nn.Module, SupportsPP):
             self.lm_head_mx = InfixV1MXFP8Linear(self.lm_head.weight.data, use_1gmm_small_t=False)
         self._stage7_enabled = True
         self._stage7_moe_mode = moe_mode
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.model.embed_input_ids(input_ids)
 
     def forward(
         self,

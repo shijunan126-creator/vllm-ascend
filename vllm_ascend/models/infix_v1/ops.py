@@ -947,6 +947,20 @@ def _add_rms_norm_dyn_mx_quant_fake(
     )
 
 
+def infix_v1_add_rms_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    residual: torch.Tensor | None = None,
+    eps: float = 1e-5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Native CANN 9.3 `(Residual Add +) RMSNorm` via `torch_npu.npu_add_rms_norm` (Ascend 950PR safe)."""
+    if residual is None:
+        out, _ = torch_npu.npu_rms_norm(x, weight, epsilon=eps)
+        return out, x
+    out, _, res_out = torch_npu.npu_add_rms_norm(x, residual, weight, epsilon=eps)
+    return out, res_out
+
+
 def infix_v1_add_rms_norm_dynamic_mx_quant(
     x: torch.Tensor,
     weight: torch.Tensor,
