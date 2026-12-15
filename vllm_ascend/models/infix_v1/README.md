@@ -128,6 +128,8 @@ Verified end-to-end on Ascend 950PR (`/workspace/venv-vllm`, `vllm==0.30.0`, `vl
 
 > **Post true-V-cache note**: the table above is from the final profile (v6) with the 128-wide SWA V cache / aligned-block change (`3ef701f`); the KV-cache layout change did not alter the bubble picture.
 
+**Graph-mode bubble ratio (v6)**: in the profiler window the total free fraction is `8.8%` (B=1) / `1.5%` (B=8). With profiler off, B=1 TPOT is only `2.2 us` above device busy, i.e. `~0.1%` real bubble. Inside the 5-layer graph, `135 us` (`7.6%` of the backbone span) is reported as bubble, but `122 us` is the L0 `FIA_v2` `MEM_WAIT` host artifact; the remaining ~95 kernels add only `13 us`. For B=1 the profile-window components are `5.5%` L0 + `0.6%` rest-of-backbone + `3.3%` inter-step host gap (per-component medians do not add exactly to the `8.8%` total). B=8 unprofiled TPOT is confounded by 5L token-collapse routing, so its graph bubble is quoted from the profiler window.
+
 **Eager note**: The Eager row's `37.3%` utilization / `62.7%` bubble are profiler-period numbers. Unprofiled Eager TPOT is `3.511 ms` vs `2.026 ms` device busy, i.e. a real bubble of `~42.3%`; decode is CPU-dispatch-bound (~19 short kernels per layer). Production decode should run `FULL_DECODE_ONLY` ACLGraph; Eager is only needed for prefill, debugging, and graph fallback. Prefill Eager is already `97.3%` efficient at `T=640`. See `infix_v1_phase2_bubble_review.md` section 7.
 
 ## 4. Next Steps (Phase 3)
