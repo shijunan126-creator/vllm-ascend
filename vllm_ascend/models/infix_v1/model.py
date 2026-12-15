@@ -491,16 +491,41 @@ class InfixV1Attention(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             per_layer_sliding_window=self.sliding_window,
+            head_size_v=self.v_head_dim,
             v_head_size=self.v_head_dim,
             sinks=self.softmax_offset,
             prefix=f"{prefix}.attn",
         )
+        if self.v_head_dim != self.head_dim and hasattr(self.attn, "get_kv_cache_spec"):
+            # vllm-ascend's hybrid KV-cache allocator currently requires SWA page
+            # sizes to divide the shared page budget (see worker.py
+            # `_reshape_kv_cache_tensors`).  Plan the cache with the padded V
+            # width so allocation succeeds, while Attention itself still runs
+            # with the true unpadded v_head_dim=128 (AscendAttentionBackendImpl
+            # binds a compact 128-wide V view over the padded buffer).
+            _orig_get_kv_cache_spec = self.attn.get_kv_cache_spec
+            _head_dim = self.head_dim
+            _v_head_dim = self.v_head_dim
+            _attn_ref = self.attn
+
+            def _uniform_page_kv_cache_spec(vllm_config: Any, _orig=_orig_get_kv_cache_spec) -> Any:
+                _attn_ref.head_size_v = _head_dim
+                try:
+                    return _orig(vllm_config)
+                finally:
+                    _attn_ref.head_size_v = _v_head_dim
+
+            self.attn.get_kv_cache_spec = _uniform_page_kv_cache_spec  # type: ignore[method-assign]
         self.qkv_mx: InfixV1MXFP8Linear | None = None
+        self.o_proj_mx: InfixV1MXFP8Linear | None = None
         self.o_proj_adaptive: InfixV1AdaptiveMXFP8Linear | None = None
 
     def enable_mxfp8(self, adaptive_o_proj: bool = True, adaptive_thresh: int = 128) -> None:
-        """Enable Stage 7a-Max 3-in-1 MXFP8 QKV (1GMM/QMM) + Strided-QKV Triton + Adaptive MXFP8 o_proj.
+        """Enable Stage 7a-Max 3-in-1 MXFP8 QKV (1GMM/QMM) + Strided-QKV Triton + MXFP8 o_proj.
 
+        For wide `o_proj` (`K >= 8192`, i.e. SWA `10240->4096` and FullAttn `8192->4096`),
+        L2-cold MXFP8 `QuantBatchMatmulV3` beats BF16 `MatMulV3` even at `B=1` (`44.5us` vs
+        `55.1us` on SWA) while halving HBM weight bandwidth, so always-on MXFP8 is used.
         Idempotent and guarded for `tensor_parallel_size == 1`.
         """
         if get_tensor_model_parallel_world_size() != 1:
@@ -512,8 +537,12 @@ class InfixV1Attention(nn.Module):
                 assert self.q_proj is not None and self.kv_proj is not None
                 w_qkv = torch.cat([self.q_proj.weight.data, self.kv_proj.weight.data], dim=0)
             self.qkv_mx = InfixV1MXFP8Linear(w_qkv, use_1gmm_small_t=True, small_t_thresh=32)
-        if adaptive_o_proj and self.o_proj_adaptive is None:
-            self.o_proj_adaptive = InfixV1AdaptiveMXFP8Linear(self.o_proj, mxfp8_thresh=adaptive_thresh)
+        if adaptive_o_proj and self.o_proj_mx is None and self.o_proj_adaptive is None:
+            o_in_features = int(self.o_proj.weight.shape[1])
+            if o_in_features >= 8192:
+                self.o_proj_mx = InfixV1MXFP8Linear(self.o_proj.weight.data, use_1gmm_small_t=False)
+            else:
+                self.o_proj_adaptive = InfixV1AdaptiveMXFP8Linear(self.o_proj, mxfp8_thresh=adaptive_thresh)
 
     def _finish_attn_and_o_proj(
         self,
@@ -524,13 +553,16 @@ class InfixV1Attention(nn.Module):
     ) -> torch.Tensor:
         q_flat = q_3d.reshape(num_tokens, -1)
         k_flat = k_3d.reshape(num_tokens, -1)
-        if self.v_head_dim != self.head_dim:
+        attn_head_size_v = getattr(self.attn, "head_size_v", self.head_dim)
+        if self.v_head_dim != self.head_dim and attn_head_size_v != self.v_head_dim:
             v_padded = F.pad(v_3d, (0, self.head_dim - self.v_head_dim))
             attn_out = self.attn(q_flat, k_flat, v_padded.reshape(num_tokens, -1))
             attn_out = attn_out.view(num_tokens, self.num_heads, self.head_dim)[..., : self.v_head_dim]
             attn_out = attn_out.reshape(num_tokens, self.num_heads * self.v_head_dim)
         else:
             attn_out = self.attn(q_flat, k_flat, v_3d.reshape(num_tokens, -1))
+        if self.o_proj_mx is not None:
+            return self.o_proj_mx(attn_out)
         if self.o_proj_adaptive is not None:
             return self.o_proj_adaptive(attn_out)
         output, _ = self.o_proj(attn_out)
