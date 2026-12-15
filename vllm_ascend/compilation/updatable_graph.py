@@ -173,6 +173,44 @@ class UpdatableGraph(torch.npu.NPUGraph):
                     task.kwargs["workspace"] = ws_buffer[ws_key]
                 task.apply(update_stream)
 
+    def update_from_source(
+        self,
+        update_stream,
+        source: ParamSource,
+    ) -> None:
+        """Stream-resolve and apply task updates in-place with zero per-step dict/dataclass allocation.
+
+        Applying task 0 (Layer 0) immediately before resolving later layers removes Python
+        loop latency from the Layer-0 `MEM_WAIT_VALUE` critical path.
+        """
+        logger.debug_once("Updating host-side attention metadata with UpdatableGraph (streaming).")
+        params_cache: dict[ParamProvider, Sequence[Params]] = {}
+        ws_buffer: dict[Hashable, Any] = {}
+        pa_op = torch_npu._npu_paged_attention
+        with torch.npu.stream(update_stream):
+            for task in self.tasks:
+                provider = task.provider
+                provider_params = params_cache.get(provider)
+                if provider_params is None:
+                    provider_params = source.get(provider)
+                    if self.provider_sizes[provider] > 1:
+                        params_cache[provider] = provider_params
+                params = provider_params[task.provider_index]
+                kwargs = task.kwargs
+                for k, v in params.items():
+                    if k in kwargs:
+                        kwargs[k] = v
+                if task.operation == pa_op:
+                    ws_key = _get_ws_key(kwargs)
+                    workspace = ws_buffer.get(ws_key)
+                    if workspace is None:
+                        ws_kwargs = kwargs.copy()
+                        ws_kwargs.pop("workspace")
+                        workspace = torch_npu._npu_paged_attention_get_workspace(**ws_kwargs)
+                        ws_buffer[ws_key] = workspace
+                    kwargs["workspace"] = workspace
+                task.apply(update_stream)
+
 
 def register_task(
     operation: Callable[..., Any],

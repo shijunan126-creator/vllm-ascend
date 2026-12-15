@@ -597,7 +597,10 @@ def _asymmetric_reshape_and_cache_triton(
     dv = value_cache.shape[-1]
     if num_tokens == 0:
         return
-    v_in = value[..., :dv].contiguous()
+    if value.shape[-1] == dv and value.is_contiguous():
+        v_in = value
+    else:
+        v_in = value[..., :dv].contiguous()
     if _asymmetric_reshape_and_cache_kernel is not None and key.device.type == "npu":
         kc_flat = key_cache.view(-1, nkv, dk)
         vc_flat = value_cache.view(-1, nkv, dv)
@@ -664,7 +667,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.is_pcp_decode_sharded = self.vllm_config.parallel_config.pcp_shard_decode_requests
         self.num_heads = num_heads
         self.head_size = head_size
-        self.head_size_v = int(kwargs.get("v_head_size") or head_size)
+        self.head_size_v = int(kwargs.get("head_size_v") or kwargs.get("v_head_size") or head_size)
         self.scale = float(scale)
         self.num_kv_heads = num_heads if num_kv_heads is None else num_kv_heads
         self.hidden_size = self.num_heads * self.head_size
@@ -900,16 +903,19 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if block_table is None:
             key = key.contiguous()
             value = value.contiguous()
-        if self.head_size_v != self.head_size:
+        need_v_copy = self.head_size_v != self.head_size and output_view.shape[-1] != self.head_size_v
+        if need_v_copy:
             fia_out = torch.empty(
                 (output_view.shape[0], self.num_heads, self.head_size_v),
                 dtype=output_view.dtype,
                 device=output_view.device,
             )
-            if block_table is None:
+            if block_table is None and value.shape[-1] != self.head_size_v:
                 value = value[..., : self.head_size_v].contiguous()
         else:
             fia_out = output_view
+            if block_table is None and self.head_size_v != self.head_size and value.shape[-1] != self.head_size_v:
+                value = value[..., : self.head_size_v].contiguous()
 
         use_max_workspace = self._use_max_workspace_for_fia_graph
         pre_tokens = (self.sliding_window - 1) if self.sliding_window is not None else SWA_INT_MAX
@@ -959,7 +965,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             },
             FIAV2ParamProvider(self._layer_name),
         )
-        if self.head_size_v != self.head_size:
+        if need_v_copy:
             output_view[:, :, : self.head_size_v].copy_(fia_out)
         return output, num_tokens
 
@@ -1004,7 +1010,20 @@ class AscendAttentionBackendImpl(AttentionImpl):
     def _bind_kv_caches(self, kv_cache) -> None:
         self.key_cache = kv_cache[0]
         v_raw = kv_cache[1]
-        if self.head_size_v != self.head_size and v_raw.ndim == 4:
+        if (
+            self.head_size_v != self.head_size
+            and v_raw.ndim == 4
+            and v_raw.shape[-1] != self.head_size_v
+        ):
+            if v_raw.shape[-1] != self.head_size:
+                raise ValueError(
+                    f"V cache head dim {v_raw.shape[-1]} matches neither head_size "
+                    f"{self.head_size} nor head_size_v {self.head_size_v}."
+                )
+            # vLLM padded the hybrid KV page to head_size (192).  All reads and
+            # writes go through this compact 128-wide view, so it is
+            # self-consistent; the tail 64 dims of the padded allocation stay
+            # unused until vLLM core supports heterogeneous SWA pages natively.
             if self.use_bnsd_kv_cache:
                 nb, nkv, bs, _ = v_raw.shape
                 self.value_cache = v_raw.reshape(-1)[: nb * nkv * bs * self.head_size_v].view(
@@ -1126,7 +1145,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             else:
                 sparse_mode = 3
             k_in = key.contiguous() if block_table is None else key
-            if block_table is None and self.head_size_v != self.head_size:
+            if block_table is None and self.head_size_v != self.head_size and value.shape[-1] != self.head_size_v:
                 v_in = value[..., : self.head_size_v].contiguous()
             elif block_table is None:
                 v_in = value.contiguous()
@@ -1150,7 +1169,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 actual_seq_kvlen=actual_seq_lengths_kv,
                 learnable_sink=self.sinks,
             )
-            if self.head_size_v != self.head_size:
+            if self.head_size_v != self.head_size and output.shape[-1] != self.head_size_v:
                 output[:num_tokens, :, : self.head_size_v].copy_(
                     attn_output.view(num_tokens, self.num_heads, self.head_size_v)
                 )

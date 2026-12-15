@@ -130,6 +130,7 @@ class ACLGraphWrapper:
         self.enable_enpu = enable_enpu
         self.use_eagle = use_eagle
         self.update_stream = update_stream
+        self._last_replay_event: torch.npu.Event | None = None
         self.attn_backend = None
         self.draft_model_metadata: list[dict[str, Any]] = []
         _acl_graph_wrappers.add(self)
@@ -298,12 +299,21 @@ class ACLGraphWrapper:
         # When FULL + EAGLE draft (merge path), replay does not need this barrier.
         is_draft_eagle = _EXTRA_CTX.is_draft_model and self.use_eagle
         need_sync = self.runtime_mode == CUDAGraphMode.FULL and not is_draft_eagle
-        if not self.enable_enpu and need_sync:
-            torch.npu.current_stream().synchronize()
+        if not self.enable_enpu and need_sync and self._last_replay_event is not None:
+            # Synchronize only the previous ACLGraph replay event instead of draining
+            # the entire current stream (which still holds next-step H2D/slot_mapping
+            # ops). The previous graph already completed before LM head / sampler, so
+            # this returns immediately and lets graph.replay() + Layer-0 task update
+            # overlap with current_stream's tail input-prep kernels.
+            self._last_replay_event.synchronize()
         if self.runtime_mode == CUDAGraphMode.FULL and use_updatable_graph(self.attn_backend):
             self._updatable_graph_replay(forward_context, entry.aclgraph)
         else:
             entry.aclgraph.replay()
+            if not self.enable_enpu and need_sync:
+                if self._last_replay_event is None:
+                    self._last_replay_event = torch.npu.Event()
+                self._last_replay_event.record(torch.npu.current_stream())
         logger.info_once("ACL graph replay is active (logged once).")
         return entry.output
 
@@ -313,16 +323,20 @@ class ACLGraphWrapper:
         graph: UpdatableGraph,
     ):
         assert self.update_stream is not None
-        if _EXTRA_CTX.is_draft_model:
-            resolved_tasks = graph.resolve_tasks(SharedSource(self.draft_model_metadata))
-        else:
-            resolved_tasks = graph.resolve_tasks(ContextSource(forward_context.attn_metadata))
+        source = (
+            SharedSource(self.draft_model_metadata)
+            if _EXTRA_CTX.is_draft_model
+            else ContextSource(forward_context.attn_metadata)
+        )
         if self.enable_enpu:
-            graph.update(self.update_stream, resolved_tasks)
+            graph.update_from_source(self.update_stream, source)
             graph.replay()
         else:
             graph.replay()
-            graph.update(self.update_stream, resolved_tasks)
+            if self._last_replay_event is None:
+                self._last_replay_event = torch.npu.Event()
+            self._last_replay_event.record(torch.npu.current_stream())
+            graph.update_from_source(self.update_stream, source)
 
 
 def weak_ref_workspaces(params):
