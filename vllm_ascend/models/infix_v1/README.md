@@ -132,6 +132,8 @@ Verified end-to-end on Ascend 950PR (`/workspace/venv-vllm`, `vllm==0.30.0`, `vl
 
 **Eager note**: The Eager row's `37.3%` utilization / `62.7%` bubble are profiler-period numbers. Unprofiled Eager TPOT is `3.511 ms` vs `2.026 ms` device busy, i.e. a real bubble of `~42.3%`; decode is CPU-dispatch-bound (~19 short kernels per layer). Production decode should run `FULL_DECODE_ONLY` ACLGraph; Eager is only needed for prefill, debugging, and graph fallback. Prefill Eager is already `97.3%` efficient at `T=640`. See `infix_v1_phase2_bubble_review.md` section 7.
 
+**W4A8 serving-path known issue (2026-12-16)**: with `VLLM_ASCEND_INFIX_V1_STAGE7_MODE=w4a8_mxfp4`, real vLLM graph-mode initialization currently fails in `profile_run` with `KeyError: '_w_gate_up_view'` (the transposed FP4 views are exposed as plain module attributes to Dynamo). The standalone Stage 7b+ harness works; the graph path needs this fixed and re-validated (TPOT + 64-token parity) before w4a8 can be used for serving.
+
 ## 4. Next Steps (Phase 3)
 1. **Multi-Card TP=8 / EP=8 Scaling** on full 42-layer 209B InfiX-V1-base weights (quantized `w4a8_mxfp4` or TP=8 MXFP8).
 2. **Scheduler granularity trade-off**: the aligned SWA/Full block sizes `[640, 256, 256]` raise the scheduler LCM block from 384 to 1280. V-cache V padding is gone; for many short concurrent requests consider vLLM's block-outermost packed layout (heterogeneous pages without padding) or a model with less extreme page ratios.
