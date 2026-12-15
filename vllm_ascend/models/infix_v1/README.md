@@ -101,7 +101,24 @@ Reproducible script on 950PR: `/workspace/infix-v1-dev/bench_phase2_unified_5lay
 | `8` | `32.0 MB` | `4.243 ms` | `4.240 ms` | **`1,885.4 tok/s`** | `22.07 GiB` |
 | `16` | `32.0 MB` | `5.185 ms` | `5.184 ms` | **`3,085.8 tok/s`** | `22.23 GiB` |
 
+### 3.3 Real `vllm` (`v0.30.0`) + `vllm-ascend` End-to-End Verification & NPU Bubble Profile
+
+Verified end-to-end on Ascend 950PR (`/workspace/venv-vllm`, `vllm==0.30.0`, `vllm-ascend` A5, 5-layer real-weight HF checkpoint `/workspace/infix-v1-5layer-ckpt`):
+- **Auto-Activation**: `process_weights_after_loading()` auto-enables Stage 7a-Max MXFP8 (`Loading model weights took 23.7741 GB` vs `40.51 GiB` BF16).
+- **Dynamo / `AscendCompiler`**: entire `InfixV1Model` backbone compiles into **1 single subgraph (`subgraph_0`) with 0 graph breaks** (`enable_npugraph_ex=True`), capturing all `FULL_DECODE_ONLY` ACLGraphs `[1, 2, 4, 8]` in `1 s` (`0.17 GiB`).
+- **Attention Backend Fixes (`attention_v1.py`)**:
+  - Native uniform-page asymmetric `v_head_size=128` (`_asymmetric_reshape_and_cache_triton`, contiguous `D_v=128` view for `FIA_v2`, `pre_tokens=sliding_window-1`, `self.sinks is None` guard before `forward_paged_attention`).
+  - Fixed an upstream Eager `sinks is not None` bug where `key.contiguous()`/`value.contiguous()` copied the entire `49104×256×512` paged KV cache every FullAttn layer (`37.06 ms/tok → 3.815 ms/tok`, `9.7×` Eager fix).
+
+| Mode (Real `vllm.LLM`, 5L `[0..4]`) | Unprofiled Pure Decode (`(T64-T16)/48`) | Profiled Period (`with_stack=False`) | NPU Busy / Util | L0 `FIA_v2` `MEM_WAIT` Bubble | Rest-of-5L (~95 ops) Bubble | Inter-Step Host/vLLM Gap | 64-tok Parity |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Real vLLM Eager (`B=1`) | `3.815 ms` (`262.1 tok/s`) | `5.533 ms` | `2.195 ms` (**39.7%**) | `119.5 µs` | `2,032.2 µs` | `1,111.5 µs` | Ref |
+| **Real vLLM ACLGraph `FULL_DECODE_ONLY` (`B=1`)** | **`2.382 ms` (`419.9 tok/s`, `1.60×`)** | **`2.406 ms`** | **`2.186 ms` (90.8%)** | **`107.5 µs` (`4.5%`)** | **`13.2 µs` (`0.5%`, 99.3% busy)** | **`106.0 µs` (`4.4%`)** | **`64/64` (100%)** |
+| **Real vLLM ACLGraph `FULL_DECODE_ONLY` (`B=8`)** | `2.940 ms` (`2,721 tok/s`)* | `4.078 ms` (`1,962 tok/s`) | **`3.804 ms` (93.3%)** | **`155.6 µs` (`3.8%`)** | **`12.9 µs` (`0.3%`, 99.6% busy)** | **`102.0 µs` (`2.5%`)** | — |
+
+*\*On the 5-layer slice, steps 16–64 converge to a repetitive token loop where all 8 sequences route to the same 13 experts (`2.94 ms/step`), whereas the profiled window (steps 2–23 across 8 distinct prompts) reflects diverse MoE routing (`4.08 ms/step`, `3.80 ms` NPU busy).*
+
 ## 4. Next Steps (Phase 3)
-1. **End-to-End `vllm serve` ACLGraph Verification** on 950PR (`--compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'`) with a saved 5-layer real-weight checkpoint `[0, 1, 2, 3, 4]`.
-2. **Native Asymmetric V-Cache (`v_head_dim=128`)** in `AscendAttentionBackendImpl` to eliminate the 64-lane V zero-pad on SWA layers inside PagedKV (saving 33% SWA V-cache HBM).
+1. **Multi-Card TP=8 / EP=8 Scaling** on full 42-layer 209B InfiX-V1-base weights (quantized `w4a8_mxfp4` or TP=8 MXFP8).
+2. **Eliminate SWA `PadV3`/`Slice`/`ViewCopy` boundary copies (`~14 µs/SWA layer`)** once vLLM core allows mismatched hybrid KV page sizes without uniform-page padding.
 3. **Training-Side Operators**: resolve `npu_fusion_attention(..., sink=...)` `cos=0.983` parity gap and validate 5-layer real-weight forward+backward+AdamW training.

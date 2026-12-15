@@ -542,6 +542,95 @@ class PAParamProvider:
         }
 
 
+try:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _asymmetric_reshape_and_cache_kernel(
+        key_ptr,
+        val_ptr,
+        key_cache_ptr,
+        val_cache_ptr,
+        slots_ptr,
+        k_stride_t,
+        k_stride_h,
+        v_stride_t,
+        v_stride_h,
+        kc_stride_s,
+        kc_stride_h,
+        vc_stride_s,
+        vc_stride_h,
+        NUM_KV_HEADS: tl.constexpr,
+        DK: tl.constexpr,
+        DV: tl.constexpr,
+        BLOCK_DK: tl.constexpr,
+        BLOCK_DV: tl.constexpr,
+    ):
+        t = tl.program_id(0)
+        slot = tl.load(slots_ptr + t).to(tl.int64)
+        if slot < 0:
+            return
+        dk_offs = tl.arange(0, BLOCK_DK)
+        dk_mask = dk_offs < DK
+        dv_offs = tl.arange(0, BLOCK_DV)
+        dv_mask = dv_offs < DV
+        for h in range(NUM_KV_HEADS):
+            k_val = tl.load(key_ptr + t * k_stride_t + h * k_stride_h + dk_offs, mask=dk_mask)
+            tl.store(key_cache_ptr + slot * kc_stride_s + h * kc_stride_h + dk_offs, k_val, mask=dk_mask)
+            v_val = tl.load(val_ptr + t * v_stride_t + h * v_stride_h + dv_offs, mask=dv_mask)
+            tl.store(val_cache_ptr + slot * vc_stride_s + h * vc_stride_h + dv_offs, v_val, mask=dv_mask)
+except ImportError:
+    triton = None
+    _asymmetric_reshape_and_cache_kernel = None
+
+
+def _asymmetric_reshape_and_cache_triton(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None:
+    """Scatter K (head_dim=DK) and V (head_dim=DV, DV != DK) into paged KV caches."""
+    num_tokens, nkv, dk = key.shape
+    dv = value_cache.shape[-1]
+    if num_tokens == 0:
+        return
+    v_in = value[..., :dv].contiguous()
+    if _asymmetric_reshape_and_cache_kernel is not None and key.device.type == "npu":
+        kc_flat = key_cache.view(-1, nkv, dk)
+        vc_flat = value_cache.view(-1, nkv, dv)
+        block_dk = 1 << (dk - 1).bit_length()
+        block_dv = 1 << (dv - 1).bit_length()
+        _asymmetric_reshape_and_cache_kernel[(num_tokens,)](
+            key,
+            v_in,
+            kc_flat,
+            vc_flat,
+            slot_mapping,
+            key.stride(0),
+            key.stride(1),
+            v_in.stride(0),
+            v_in.stride(1),
+            kc_flat.stride(0),
+            kc_flat.stride(1),
+            vc_flat.stride(0),
+            vc_flat.stride(1),
+            NUM_KV_HEADS=nkv,
+            DK=dk,
+            DV=dv,
+            BLOCK_DK=block_dk,
+            BLOCK_DV=block_dv,
+        )
+    else:
+        valid = slot_mapping >= 0
+        if valid.any():
+            slots = slot_mapping[valid].to(torch.long)
+            key_cache.view(-1, nkv, dk).index_copy_(0, slots, key[valid])
+            value_cache.view(-1, nkv, dv).index_copy_(0, slots, v_in[valid])
+
+
 class AscendAttentionBackendImpl(AttentionImpl):
     def __init__(
         self,
@@ -575,6 +664,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.is_pcp_decode_sharded = self.vllm_config.parallel_config.pcp_shard_decode_requests
         self.num_heads = num_heads
         self.head_size = head_size
+        self.head_size_v = int(kwargs.get("v_head_size") or head_size)
         self.scale = float(scale)
         self.num_kv_heads = num_heads if num_kv_heads is None else num_kv_heads
         self.hidden_size = self.num_heads * self.head_size
@@ -810,8 +900,19 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if block_table is None:
             key = key.contiguous()
             value = value.contiguous()
+        if self.head_size_v != self.head_size:
+            fia_out = torch.empty(
+                (output_view.shape[0], self.num_heads, self.head_size_v),
+                dtype=output_view.dtype,
+                device=output_view.device,
+            )
+            if block_table is None:
+                value = value[..., : self.head_size_v].contiguous()
+        else:
+            fia_out = output_view
 
         use_max_workspace = self._use_max_workspace_for_fia_graph
+        pre_tokens = (self.sliding_window - 1) if self.sliding_window is not None else SWA_INT_MAX
         workspace = get_capture_resource(
             _FIA_V2_WORKSPACE_KEY,
             lambda: torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(
@@ -828,7 +929,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 softmax_scale=self.scale,
                 num_query_heads=self.num_heads,
                 sparse_mode=4 if self.sliding_window is not None else 3,
-                pre_tokens=self.sliding_window if self.sliding_window is not None else SWA_INT_MAX,
+                pre_tokens=pre_tokens,
                 next_tokens=0,
                 learnable_sink=self.sinks,
             ),
@@ -849,15 +950,17 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 "num_key_value_heads": self.num_kv_heads,
                 "num_query_heads": self.num_heads,
                 "sparse_mode": 4 if self.sliding_window is not None else 3,
-                "pre_tokens": self.sliding_window if self.sliding_window is not None else SWA_INT_MAX,
+                "pre_tokens": pre_tokens,
                 "next_tokens": 0,
                 "softmax_scale": self.scale,
                 "learnable_sink": self.sinks,
                 "workspace": workspace,
-                "out": [output_view, softmax_lse],
+                "out": [fia_out, softmax_lse],
             },
             FIAV2ParamProvider(self._layer_name),
         )
+        if self.head_size_v != self.head_size:
+            output_view[:, :, : self.head_size_v].copy_(fia_out)
         return output, num_tokens
 
     def full_graph_pa(
@@ -898,6 +1001,23 @@ class AscendAttentionBackendImpl(AttentionImpl):
         )
         return output
 
+    def _bind_kv_caches(self, kv_cache) -> None:
+        self.key_cache = kv_cache[0]
+        v_raw = kv_cache[1]
+        if self.head_size_v != self.head_size and v_raw.ndim == 4:
+            if self.use_bnsd_kv_cache:
+                nb, nkv, bs, _ = v_raw.shape
+                self.value_cache = v_raw.reshape(-1)[: nb * nkv * bs * self.head_size_v].view(
+                    nb, nkv, bs, self.head_size_v
+                )
+            else:
+                nb, bs, nkv, _ = v_raw.shape
+                self.value_cache = v_raw.reshape(-1)[: nb * bs * nkv * self.head_size_v].view(
+                    nb, bs, nkv, self.head_size_v
+                )
+        else:
+            self.value_cache = v_raw
+
     def _get_kv_cache_block_size(self, cache: torch.Tensor) -> int:
         """Read tokens per page from an NZ, head-major or token-major cache view."""
         if cache.ndim == 5:
@@ -928,7 +1048,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                     or isinstance(kv_cache, (list, tuple))
                     and len(kv_cache) >= 2
                 ):
-                    self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
+                    self._bind_kv_caches(kv_cache)
 
             if self.key_cache is None or self.value_cache is None:
                 raise RuntimeError(
@@ -1005,14 +1125,21 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 sparse_mode = 4
             else:
                 sparse_mode = 3
+            k_in = key.contiguous() if block_table is None else key
+            if block_table is None and self.head_size_v != self.head_size:
+                v_in = value[..., : self.head_size_v].contiguous()
+            elif block_table is None:
+                v_in = value.contiguous()
+            else:
+                v_in = value
             attn_output, _ = torch_npu.npu_fused_infer_attention_score_v2(
                 query,
-                key.contiguous(),
-                value.contiguous(),
+                k_in,
+                v_in,
                 num_query_heads=self.num_heads,
                 num_key_value_heads=self.num_kv_heads,
                 input_layout="TND",
-                pre_tokens=self.sliding_window if self.sliding_window is not None else SWA_INT_MAX,
+                pre_tokens=(self.sliding_window - 1) if self.sliding_window is not None else SWA_INT_MAX,
                 next_tokens=0,
                 atten_mask=attn_metadata.attn_mask,
                 sparse_mode=sparse_mode,
@@ -1023,6 +1150,11 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 actual_seq_kvlen=actual_seq_lengths_kv,
                 learnable_sink=self.sinks,
             )
+            if self.head_size_v != self.head_size:
+                output[:num_tokens, :, : self.head_size_v].copy_(
+                    attn_output.view(num_tokens, self.num_heads, self.head_size_v)
+                )
+                return output
         else:
             if not attn_metadata.causal and self.sliding_window is not None:
                 attn_mask, sparse_mode, pre_tokens, next_tokens = self._get_fia_mask_params(attn_metadata, query.device)
@@ -1279,16 +1411,21 @@ class AscendAttentionBackendImpl(AttentionImpl):
             return
 
         if self.key_cache is None:
-            self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
+            self._bind_kv_caches(kv_cache)
 
-        DeviceOperator.reshape_and_cache(
-            key=key,
-            value=value,
-            key_cache=self.key_cache,
-            value_cache=self.value_cache,
-            slot_mapping=slot_mapping,
-            use_bnsd=self.use_bnsd_kv_cache,
-        )
+        if self.head_size_v != self.head_size:
+            _asymmetric_reshape_and_cache_triton(
+                key, value, self.key_cache, self.value_cache, slot_mapping
+            )
+        else:
+            DeviceOperator.reshape_and_cache(
+                key=key,
+                value=value,
+                key_cache=self.key_cache,
+                value_cache=self.value_cache,
+                slot_mapping=slot_mapping,
+                use_bnsd=self.use_bnsd_kv_cache,
+            )
 
     def reshape_and_cache(
         self,
@@ -1301,7 +1438,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
     ):
         if len(kv_cache) > 1:
             if self.key_cache is None:
-                self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
+                self._bind_kv_caches(kv_cache)
             if self.kv_sharing_target_layer_name is not None:
                 # KV-sharing target layers consume another layer's cache.
                 # Writing their dummy/current K/V would overwrite shared slots.
@@ -1315,14 +1452,19 @@ class AscendAttentionBackendImpl(AttentionImpl):
             # quick fix to make sure slots is int32 for cross attention case.
             # see: https://github.com/vllm-project/vllm/blob/ce88756b967c2c5006746a424c15dd59a284ed8c/vllm/model_executor/layers/attention/cross_attention.py#L117
             slots_to_cache = slots[: attn_metadata.num_actual_tokens] if not encoder_decoder else slots.to(torch.int32)
-            DeviceOperator.reshape_and_cache(
-                key=key_to_cache,
-                value=value_to_cache,
-                key_cache=self.key_cache,
-                value_cache=self.value_cache,
-                slot_mapping=slots_to_cache,
-                use_bnsd=self.use_bnsd_kv_cache,
-            )
+            if self.head_size_v != self.head_size:
+                _asymmetric_reshape_and_cache_triton(
+                    key_to_cache, value_to_cache, self.key_cache, self.value_cache, slots_to_cache
+                )
+            else:
+                DeviceOperator.reshape_and_cache(
+                    key=key_to_cache,
+                    value=value_to_cache,
+                    key_cache=self.key_cache,
+                    value_cache=self.value_cache,
+                    slot_mapping=slots_to_cache,
+                    use_bnsd=self.use_bnsd_kv_cache,
+                )
             notify_kv_cache_written()
         return query, key, value, output
 
@@ -1401,6 +1543,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             if (
                 attn_metadata.attn_state == AscendAttentionState.DecodeOnly
                 and self.sliding_window is None
+                and self.sinks is None
                 and using_paged_attention(num_tokens, self.vllm_config, self.head_size)
             ):
                 output = self.forward_paged_attention(query, attn_metadata, output)
@@ -1454,7 +1597,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 or isinstance(kv_cache, (list, tuple))
                 and len(kv_cache) >= 2
             ):
-                self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
+                self._bind_kv_caches(kv_cache)
 
         output_padded = None
         if key is not None and value is not None:

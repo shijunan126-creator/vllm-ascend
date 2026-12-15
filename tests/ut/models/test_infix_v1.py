@@ -156,18 +156,19 @@ def _install_vllm_stubs_if_missing() -> None:
             return logits
 
     class _StubAttention(nn.Module):
-        def __init__(self, num_heads: int, head_size: int, scale: float, num_kv_heads: int, **_kw):
+        def __init__(self, num_heads: int, head_size: int, scale: float, num_kv_heads: int, head_size_v: int | None = None, **_kw):
             super().__init__()
             self.num_heads = num_heads
             self.num_kv_heads = num_kv_heads
             self.head_size = head_size
+            self.head_size_v = head_size_v if head_size_v is not None else head_size
             self.scale = scale
 
         def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
             t = q.shape[0]
             q4 = q.view(t, self.num_heads, self.head_size).transpose(0, 1).unsqueeze(0).float()
             k4 = k.view(t, self.num_kv_heads, self.head_size).transpose(0, 1).unsqueeze(0).float()
-            v4 = v.view(t, self.num_kv_heads, self.head_size).transpose(0, 1).unsqueeze(0).float()
+            v4 = v.view(t, self.num_kv_heads, self.head_size_v).transpose(0, 1).unsqueeze(0).float()
             rep = self.num_heads // self.num_kv_heads
             k4 = k4.repeat_interleave(rep, dim=1)
             v4 = v4.repeat_interleave(rep, dim=1)
@@ -177,7 +178,7 @@ def _install_vllm_stubs_if_missing() -> None:
                 scores = scores.masked_fill(mask, float("-inf"))
             probs = torch.softmax(scores, dim=-1)
             out = torch.matmul(probs, v4).squeeze(0).transpose(0, 1).contiguous().to(q.dtype)
-            return out.view(t, self.num_heads * self.head_size)
+            return out.view(t, self.num_heads * self.head_size_v)
 
     sys.modules["vllm.model_executor.layers.attention"].Attention = _StubAttention
     sys.modules["vllm.model_executor.layers.layernorm"].RMSNorm = _StubRMSNorm
