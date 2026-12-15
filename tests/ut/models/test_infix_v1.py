@@ -361,11 +361,114 @@ def test_live_npu_production_model_stage7_idempotent_logits_and_aclgraph():
     m.logits_processor.soft_cap = None
 
     # 5. Phase 2: Run InfixV1ACLGraphRunner directly on production AscendInfixV1ForCausalLM (B=4 heterogeneous)!
-    runner = infix_aclgraph.InfixV1ACLGraphRunner(m, batch_size=4, max_cache_len=640, enable_super_kernel=True)
+    runner = infix_aclgraph.InfixV1ACLGraphRunner(
+        m, batch_size=4, max_cache_len=640, enable_super_kernel=True, in_graph_feedback=True
+    )
     toks = torch.tensor([1, 2, 3, 4], dtype=torch.long, device=dev)
-    poss = torch.tensor([11, 520, 63, 599], dtype=torch.long, device=dev)
-    logits_g, next_g = runner.step(toks, poss, [12, 521, 64, 600])
+    poss = torch.tensor([508, 509, 510, 511], dtype=torch.long, device=dev)
+    kvlens = [509, 510, 511, 512]
+    # Run 6 multi-step autoregressive tokens crossing SWA W=512 (509..517) via in-graph feedback!
+    for li in range(2):
+        runner.kv_cache.k_bufs[li].normal_(0, 0.05)
+        runner.kv_cache.v_bufs[li].normal_(0, 0.05)
+    k_snap = {li: buf.clone() for li, buf in runner.kv_cache.k_bufs.items()}
+    v_snap = {li: buf.clone() for li, buf in runner.kv_cache.v_bufs.items()}
+
+    # Eager unified path reference (exact same FIA_v2 sparse_mode=4 semantics!)
+    eager_seq = [toks.clone()]
+    cur_tok, cur_pos = toks.clone(), poss.clone()
+    for s in range(6):
+        _, nxt = runner.run_eager_step(cur_tok, cur_pos, [k + s for k in kvlens])
+        eager_seq.append(nxt.clone())
+        cur_tok = nxt.clone()
+        cur_pos = cur_pos + 1
+    eager_out = torch.stack(eager_seq, dim=0)
+
+    # Restore KV snapshot and run Updatable ACLGraph generate_tokens()!
+    for li in range(2):
+        runner.kv_cache.k_bufs[li].copy_(k_snap[li])
+        runner.kv_cache.v_bufs[li].copy_(v_snap[li])
+    graph_out = runner.generate_tokens(toks, poss, kvlens, num_steps=6)
     torch.npu.synchronize()
-    assert logits_g.shape == (4, 256)
-    assert next_g.shape == (4,)
-    assert torch.isfinite(logits_g).all()
+    assert graph_out.shape == (7, 4)
+    assert torch.equal(graph_out, eager_out), f"SWA>512 mismatch:\n{graph_out}\nvs\n{eager_out}"
+
+
+@pytest.mark.skipif(not HAS_NPU, reason="Requires Ascend 950PR NPU with torch_npu")
+def test_dynamo_dynamic_shapes_zero_graph_breaks_on_npu():
+    """Verify Dynamo dynamic-T tracing produces 0 graph breaks and 0 ConstraintViolationErrors."""
+    import torch._dynamo as dyn
+    from vllm_ascend.models.infix_v1 import ops
+
+    dev = torch.device("npu:0")
+    torch.manual_seed(0)
+
+    def _assert_zero_breaks(name: str, fn, *args, mark_dims=()):
+        dyn.reset()
+        for t, d in mark_dims:
+            dyn.mark_dynamic(t, d)
+        exp = dyn.explain(fn)(*args)
+        assert exp.graph_break_count == 0, f"{name} had {exp.graph_break_count} breaks: {exp.break_reasons}"
+
+    # 1) Triton Strided-QKV (both cache & no-cache) under dynamic T
+    nq, nkv, hd, vhd = 80, 8, 192, 128
+    stride = nq * hd + nkv * hd + nkv * vhd
+    qkv = torch.randn(4, stride, dtype=torch.bfloat16, device=dev)
+    qw = torch.ones(hd, dtype=torch.bfloat16, device=dev)
+    kw = torch.ones(hd, dtype=torch.bfloat16, device=dev)
+    rc = ops.InfixV1PrecomputedRoPE(hd, 0.334, 5e4, 2048, device=dev)
+    pos = torch.tensor([5, 6, 7, 8], dtype=torch.long, device=dev)
+    kc = torch.zeros(4, 2048, nkv, hd, dtype=torch.bfloat16, device=dev)
+    vc = torch.zeros(4, 2048, nkv, vhd, dtype=torch.bfloat16, device=dev)
+    _assert_zero_breaks(
+        "strided_qkv_cache_dyn",
+        lambda q, p: ops.infix_v1_strided_qkv_qknorm_rope_kvcache(
+            q, qw, kw, rc, p, num_q_heads=nq, num_kv_heads=nkv, head_dim=hd, v_head_dim=vhd,
+            k_cache=kc, v_cache=vc, batch_seq_stride=2048,
+        )[0],
+        qkv, pos, mark_dims=[(qkv, 0), (pos, 0)],
+    )
+    _assert_zero_breaks(
+        "strided_qkv_nocache_dyn",
+        lambda q, p: ops.infix_v1_strided_qkv_qknorm_rope_kvcache(
+            q, qw, kw, rc, p, num_q_heads=nq, num_kv_heads=nkv, head_dim=hd, v_head_dim=vhd,
+        )[0],
+        qkv, pos, mark_dims=[(qkv, 0), (pos, 0)],
+    )
+
+    # 2) AddRMSNormDynMXQuant + MXFP8Linear 1GMM + SwiGLUMXQuant + AdaptiveMXFP8Linear under dynamic T
+    w = torch.randn(256, 256, dtype=torch.bfloat16, device=dev) * 0.02
+    lin = ops.InfixV1MXFP8Linear(w, use_1gmm_small_t=True, small_t_thresh=32)
+    x = torch.randn(4, 256, dtype=torch.bfloat16, device=dev)
+    nw = torch.ones(256, dtype=torch.bfloat16, device=dev)
+    _assert_zero_breaks(
+        "norm_mxfp8_linear_dyn",
+        lambda a: lin.forward_prequant(*ops.infix_v1_add_rms_norm_dynamic_mx_quant(a, nw)[:2], a.shape),
+        x, mark_dims=[(x, 0)],
+    )
+    bf_lin = nn.Linear(256, 256, bias=False, dtype=torch.bfloat16, device=dev)
+    adap = ops.InfixV1AdaptiveMXFP8Linear(bf_lin, mxfp8_thresh=128)
+    _assert_zero_breaks("adaptive_mxfp8_linear_dyn", lambda a: adap(a), x, mark_dims=[(x, 0)])
+
+    gu = torch.randn(4, 512, dtype=torch.bfloat16, device=dev)
+    _assert_zero_breaks("swiglu_mx_quant_dyn", lambda a: ops.infix_v1_swiglu_mx_quant(a, limit=16.0)[0], gu, mark_dims=[(gu, 0)])
+
+    # 3) Full fused MoE (with HF32 router & npu_moe_init_routing_v2) under dynamic T
+    E, H, D, K = 4, 256, 128, 2
+    gw = torch.randn(E, H, dtype=torch.float32, device=dev) * 0.1
+    rb = torch.zeros(E, dtype=torch.float32, device=dev)
+    w1 = torch.randn(E, H, 2 * D, dtype=torch.bfloat16, device=dev) * 0.05
+    w2 = torch.randn(E, D, H, dtype=torch.bfloat16, device=dev) * 0.05
+    _assert_zero_breaks(
+        "fused_moe_dyn",
+        lambda a: ops.infix_v1_fused_moe_forward(
+            a, gw, rb, w1, w2, num_experts=E, top_k=K, quant_mode="bf16", router_precision="hf32",
+        ),
+        x, mark_dims=[(x, 0)],
+    )
+
+    # 4) Verify _get_mxfp8_gl is device-keyed (P2-A migration safety)
+    g_cpu = ops._get_mxfp8_gl(7, torch.device("cpu"))
+    g_npu = ops._get_mxfp8_gl(7, dev)
+    assert g_cpu.device.type == "cpu" and g_npu.device.type == "npu"
+

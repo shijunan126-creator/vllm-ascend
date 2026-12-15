@@ -568,6 +568,207 @@ def infix_v1_qknorm_partial_rope(
     return infix_v1_merged_qk_partial_rope(q_normed, k_normed, cos, sin, rope_cache.rotary_dim)
 
 
+def _dispatch_strided_qkv_triton(
+    qkv_2d: torch.Tensor,
+    q_out: torch.Tensor,
+    k_dst: torch.Tensor,
+    v_dst: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    cos_half: torch.Tensor,
+    sin_half: torch.Tensor,
+    pos_flat: torch.Tensor,
+    *,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    v_head_dim: int,
+    eps: float,
+    write_cache: bool,
+    batch_seq_stride: int,
+) -> None:
+    tokens = qkv_2d.shape[0]
+    if tokens <= 0:
+        return
+    q_size = num_q_heads * head_dim
+    k_size = num_kv_heads * head_dim
+    v_size = num_kv_heads * v_head_dim
+    rotary_pairs = cos_half.shape[-1]
+    if 1 <= tokens <= 15 and num_q_heads % 8 == 0:
+        bq = 4 if tokens == 1 else (8 if tokens <= 4 else 16 if num_q_heads % 16 == 0 else 8)
+        grid = (tokens * (num_q_heads // bq + 2),)
+        _infix_v1_qknorm_rope_kvcache_small_kernel[grid](
+            qkv_2d,
+            q_out,
+            k_dst,
+            v_dst,
+            q_norm_weight,
+            k_norm_weight,
+            cos_half,
+            sin_half,
+            pos_flat,
+            QKV_STRIDE=q_size + k_size + v_size,
+            K_OFFSET=q_size,
+            V_OFFSET=q_size + k_size,
+            NUM_Q_HEADS=num_q_heads,
+            NUM_KV_HEADS=num_kv_heads,
+            HEAD_DIM=head_dim,
+            V_HEAD_DIM=v_head_dim,
+            ROTARY_PAIRS=rotary_pairs,
+            EPS=float(eps),
+            BLOCK_Q=bq,
+            WRITE_CACHE=write_cache,
+            BATCH_SEQ_STRIDE=int(batch_seq_stride),
+        )
+    else:
+        q_chunk = 16 if num_q_heads % 16 == 0 else (8 if num_q_heads % 8 == 0 else num_q_heads)
+        _infix_v1_qknorm_rope_kvcache_tok_kernel[(min(_get_vector_core_num(), tokens),)](
+            qkv_2d,
+            q_out,
+            k_dst,
+            v_dst,
+            q_norm_weight,
+            k_norm_weight,
+            cos_half,
+            sin_half,
+            pos_flat,
+            tokens,
+            QKV_STRIDE=q_size + k_size + v_size,
+            K_OFFSET=q_size,
+            V_OFFSET=q_size + k_size,
+            NUM_Q_HEADS=num_q_heads,
+            NUM_KV_HEADS=num_kv_heads,
+            HEAD_DIM=head_dim,
+            V_HEAD_DIM=v_head_dim,
+            ROTARY_PAIRS=rotary_pairs,
+            EPS=float(eps),
+            Q_CHUNK=q_chunk,
+            WRITE_CACHE=write_cache,
+            BATCH_SEQ_STRIDE=int(batch_seq_stride),
+        )
+
+
+@torch.library.custom_op("infix_v1::strided_qkv_no_cache", mutates_args=())
+def _strided_qkv_no_cache_op(
+    qkv_2d: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    cos_half: torch.Tensor,
+    sin_half: torch.Tensor,
+    pos_flat: torch.Tensor,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    v_head_dim: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    tokens = qkv_2d.shape[0]
+    q_out = torch.empty((tokens, num_q_heads, head_dim), dtype=qkv_2d.dtype, device=qkv_2d.device)
+    k_out = torch.empty((tokens, num_kv_heads, head_dim), dtype=qkv_2d.dtype, device=qkv_2d.device)
+    v_out = torch.empty((tokens, num_kv_heads, v_head_dim), dtype=qkv_2d.dtype, device=qkv_2d.device)
+    _dispatch_strided_qkv_triton(
+        qkv_2d,
+        q_out,
+        k_out,
+        v_out,
+        q_norm_weight,
+        k_norm_weight,
+        cos_half,
+        sin_half,
+        pos_flat,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        v_head_dim=v_head_dim,
+        eps=eps,
+        write_cache=False,
+        batch_seq_stride=0,
+    )
+    return q_out, k_out, v_out
+
+
+@_strided_qkv_no_cache_op.register_fake
+def _strided_qkv_no_cache_fake(
+    qkv_2d: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    cos_half: torch.Tensor,
+    sin_half: torch.Tensor,
+    pos_flat: torch.Tensor,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    v_head_dim: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    tokens = qkv_2d.shape[0]
+    return (
+        qkv_2d.new_empty((tokens, num_q_heads, head_dim)),
+        qkv_2d.new_empty((tokens, num_kv_heads, head_dim)),
+        qkv_2d.new_empty((tokens, num_kv_heads, v_head_dim)),
+    )
+
+
+@torch.library.custom_op("infix_v1::strided_qkv_cache", mutates_args=("k_cache", "v_cache"))
+def _strided_qkv_cache_op(
+    qkv_2d: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    cos_half: torch.Tensor,
+    sin_half: torch.Tensor,
+    pos_flat: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    v_head_dim: int,
+    eps: float,
+    batch_seq_stride: int,
+) -> torch.Tensor:
+    tokens = qkv_2d.shape[0]
+    q_out = torch.empty((tokens, num_q_heads, head_dim), dtype=qkv_2d.dtype, device=qkv_2d.device)
+    _dispatch_strided_qkv_triton(
+        qkv_2d,
+        q_out,
+        k_cache,
+        v_cache,
+        q_norm_weight,
+        k_norm_weight,
+        cos_half,
+        sin_half,
+        pos_flat,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        v_head_dim=v_head_dim,
+        eps=eps,
+        write_cache=True,
+        batch_seq_stride=batch_seq_stride,
+    )
+    return q_out
+
+
+@_strided_qkv_cache_op.register_fake
+def _strided_qkv_cache_fake(
+    qkv_2d: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    cos_half: torch.Tensor,
+    sin_half: torch.Tensor,
+    pos_flat: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    v_head_dim: int,
+    eps: float,
+    batch_seq_stride: int,
+) -> torch.Tensor:
+    return qkv_2d.new_empty((qkv_2d.shape[0], num_q_heads, head_dim))
+
+
 def infix_v1_strided_qkv_qknorm_rope_kvcache(
     qkv: torch.Tensor,
     q_norm_weight: torch.Tensor,
@@ -587,91 +788,82 @@ def infix_v1_strided_qkv_qknorm_rope_kvcache(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Zero-copy Strided-QKV `QKNorm + fp32 Partial RoPE + Direct Static KV-Cache` (Stage 7+ / ACLGraph).
 
-    When `k_cache` and `v_cache` are provided (`[B, max_len, Nkv, D]`):
-      - `batch_seq_stride == 0` (B=1 prefill/decode): scatters K/V directly to slot `pos`.
-      - `batch_seq_stride > 0` (B>=1 batched decode): scatters token `b` directly to
-        `b * batch_seq_stride + pos[b]` inside `[B, max_len, Nkv, D]` BSND KV-caches
-        (100% ACLGraph-capturable, zero host sync).
+    Wrapped via `torch.library.custom_op` so `torch.compile` / Dynamo dynamic-shape tracing
+    produces zero graph breaks and zero SymInt constraint violations.
     """
     qkv_2d = qkv.reshape(-1, qkv.shape[-1])
     if not qkv_2d.is_contiguous():
         qkv_2d = qkv_2d.contiguous()
+    write_cache = k_cache is not None and v_cache is not None
+
+    if _HAS_TRITON and qkv_2d.dtype == torch.bfloat16:
+        rope_cache._ensure_capacity(positions)
+        pos_flat = positions.reshape(-1)
+        if write_cache:
+            assert k_cache is not None and v_cache is not None
+            if q_out is not None and not torch.compiler.is_compiling():
+                _dispatch_strided_qkv_triton(
+                    qkv_2d,
+                    q_out,
+                    k_cache,
+                    v_cache,
+                    q_norm_weight,
+                    k_norm_weight,
+                    rope_cache.cos_half,
+                    rope_cache.sin_half,
+                    pos_flat,
+                    num_q_heads=num_q_heads,
+                    num_kv_heads=num_kv_heads,
+                    head_dim=head_dim,
+                    v_head_dim=v_head_dim,
+                    eps=float(eps),
+                    write_cache=True,
+                    batch_seq_stride=int(batch_seq_stride),
+                )
+                return q_out, k_cache, v_cache
+            q_res = _strided_qkv_cache_op(
+                qkv_2d,
+                q_norm_weight,
+                k_norm_weight,
+                rope_cache.cos_half,
+                rope_cache.sin_half,
+                pos_flat,
+                k_cache,
+                v_cache,
+                int(num_q_heads),
+                int(num_kv_heads),
+                int(head_dim),
+                int(v_head_dim),
+                float(eps),
+                int(batch_seq_stride),
+            )
+            if q_out is not None:
+                q_out.copy_(q_res.view_as(q_out))
+                return q_out, k_cache, v_cache
+            return q_res, k_cache, v_cache
+
+        q_res, k_res, v_res = _strided_qkv_no_cache_op(
+            qkv_2d,
+            q_norm_weight,
+            k_norm_weight,
+            rope_cache.cos_half,
+            rope_cache.sin_half,
+            pos_flat,
+            int(num_q_heads),
+            int(num_kv_heads),
+            int(head_dim),
+            int(v_head_dim),
+            float(eps),
+        )
+        if q_out is not None:
+            q_out.copy_(q_res.view_as(q_out))
+            return q_out, k_res, v_res
+        return q_res, k_res, v_res
+
     tokens = qkv_2d.shape[0]
     q_size = num_q_heads * head_dim
     k_size = num_kv_heads * head_dim
     v_size = num_kv_heads * v_head_dim
-    write_cache = k_cache is not None and v_cache is not None
-
-    if _HAS_TRITON and qkv_2d.dtype == torch.bfloat16 and tokens > 0:
-        rope_cache._ensure_capacity(positions)
-        if q_out is None:
-            q_out = torch.empty((tokens, num_q_heads, head_dim), dtype=qkv_2d.dtype, device=qkv_2d.device)
-        k_dst = (
-            k_cache
-            if write_cache
-            else torch.empty((tokens, num_kv_heads, head_dim), dtype=qkv_2d.dtype, device=qkv_2d.device)
-        )
-        v_dst = (
-            v_cache
-            if write_cache
-            else torch.empty((tokens, num_kv_heads, v_head_dim), dtype=qkv_2d.dtype, device=qkv_2d.device)
-        )
-        rotary_pairs = rope_cache.rotary_dim // 2
-        pos_flat = positions.reshape(-1)
-        if 1 <= tokens <= 15 and num_q_heads % 8 == 0:
-            bq = 4 if tokens == 1 else (8 if tokens <= 4 else 16 if num_q_heads % 16 == 0 else 8)
-            grid = (tokens * (num_q_heads // bq + 2),)
-            _infix_v1_qknorm_rope_kvcache_small_kernel[grid](
-                qkv_2d,
-                q_out,
-                k_dst,
-                v_dst,
-                q_norm_weight,
-                k_norm_weight,
-                rope_cache.cos_half,
-                rope_cache.sin_half,
-                pos_flat,
-                QKV_STRIDE=q_size + k_size + v_size,
-                K_OFFSET=q_size,
-                V_OFFSET=q_size + k_size,
-                NUM_Q_HEADS=num_q_heads,
-                NUM_KV_HEADS=num_kv_heads,
-                HEAD_DIM=head_dim,
-                V_HEAD_DIM=v_head_dim,
-                ROTARY_PAIRS=rotary_pairs,
-                EPS=float(eps),
-                BLOCK_Q=bq,
-                WRITE_CACHE=write_cache,
-                BATCH_SEQ_STRIDE=int(batch_seq_stride),
-            )
-        else:
-            q_chunk = 16 if num_q_heads % 16 == 0 else (8 if num_q_heads % 8 == 0 else num_q_heads)
-            _infix_v1_qknorm_rope_kvcache_tok_kernel[(min(_get_vector_core_num(), tokens),)](
-                qkv_2d,
-                q_out,
-                k_dst,
-                v_dst,
-                q_norm_weight,
-                k_norm_weight,
-                rope_cache.cos_half,
-                rope_cache.sin_half,
-                pos_flat,
-                tokens,
-                QKV_STRIDE=q_size + k_size + v_size,
-                K_OFFSET=q_size,
-                V_OFFSET=q_size + k_size,
-                NUM_Q_HEADS=num_q_heads,
-                NUM_KV_HEADS=num_kv_heads,
-                HEAD_DIM=head_dim,
-                V_HEAD_DIM=v_head_dim,
-                ROTARY_PAIRS=rotary_pairs,
-                EPS=float(eps),
-                Q_CHUNK=q_chunk,
-                WRITE_CACHE=write_cache,
-                BATCH_SEQ_STRIDE=int(batch_seq_stride),
-            )
-        return q_out, k_dst, v_dst
-
     q, k, v = qkv_2d.split([q_size, k_size, v_size], dim=-1)
     q_out_calc, k_out = infix_v1_qknorm_partial_rope(
         q.view(tokens, num_q_heads, head_dim),
@@ -689,6 +881,7 @@ def infix_v1_strided_qkv_qknorm_rope_kvcache(
         q_out = q_out_calc
     v_out = v.view(tokens, num_kv_heads, v_head_dim).contiguous()
     if write_cache:
+        assert k_cache is not None and v_cache is not None
         pos = positions.reshape(-1)
         if batch_seq_stride > 0:
             batch_idx = torch.arange(tokens, device=pos.device, dtype=pos.dtype)
@@ -699,6 +892,59 @@ def infix_v1_strided_qkv_qknorm_rope_kvcache(
             v_cache[0, pos] = v_out
         return q_out, k_cache, v_cache
     return q_out, k_out, v_out
+
+
+@torch.library.custom_op("infix_v1::rms_norm_dyn_mx_quant", mutates_args=())
+def _rms_norm_dyn_mx_quant_op(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    x_q, x_s, _ = torch_npu.npu_rms_norm_dynamic_mx_quant(
+        x_2d, weight, epsilon=eps, dst_type=torch_npu.float8_e4m3fn
+    )
+    return x_q, x_s
+
+
+@_rms_norm_dyn_mx_quant_op.register_fake
+def _rms_norm_dyn_mx_quant_fake(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    t, hd = x_2d.shape
+    return (
+        torch.empty((t, hd), dtype=torch.float8_e4m3fn, device=x_2d.device),
+        torch.empty((t, hd // 64, 2), dtype=torch.uint8, device=x_2d.device),
+    )
+
+
+@torch.library.custom_op("infix_v1::add_rms_norm_dyn_mx_quant", mutates_args=())
+def _add_rms_norm_dyn_mx_quant_op(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    residual_2d: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    x_q, res_2d, x_s, _ = torch_npu.npu_add_rms_norm_dynamic_mx_quant(
+        residual_2d, x_2d, weight, epsilon=eps, dst_type=torch_npu.float8_e4m3fn
+    )
+    return x_q, x_s, res_2d
+
+
+@_add_rms_norm_dyn_mx_quant_op.register_fake
+def _add_rms_norm_dyn_mx_quant_fake(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    residual_2d: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    t, hd = x_2d.shape
+    return (
+        torch.empty((t, hd), dtype=torch.float8_e4m3fn, device=x_2d.device),
+        torch.empty((t, hd // 64, 2), dtype=torch.uint8, device=x_2d.device),
+        torch.empty_like(x_2d),
+    )
 
 
 def infix_v1_add_rms_norm_dynamic_mx_quant(
@@ -716,21 +962,101 @@ def infix_v1_add_rms_norm_dynamic_mx_quant(
     hd = orig_shape[-1]
     x_2d = x.reshape(-1, hd)
     if residual is None:
-        x_q, x_s, _ = torch_npu.npu_rms_norm_dynamic_mx_quant(
-            x_2d, weight, epsilon=eps, dst_type=torch_npu.float8_e4m3fn
-        )
+        x_q, x_s = _rms_norm_dyn_mx_quant_op(x_2d, weight, float(eps))
         return x_q, x_s, x
-    x_q, res_2d, x_s, _ = torch_npu.npu_add_rms_norm_dynamic_mx_quant(
-        residual.reshape(-1, hd), x_2d, weight, epsilon=eps, dst_type=torch_npu.float8_e4m3fn
+    x_q, x_s, res_out = _add_rms_norm_dyn_mx_quant_op(x_2d, weight, residual.reshape(-1, hd), float(eps))
+    return x_q, x_s, res_out.view(orig_shape)
+
+
+_MXFP8_GL_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
+def _get_mxfp8_gl(t: int, device: torch.device) -> torch.Tensor:
+    key = (device, t)
+    g = _MXFP8_GL_CACHE.get(key)
+    if g is None:
+        g = torch.tensor([t], dtype=torch.int64, device=device)
+        _MXFP8_GL_CACHE[key] = g
+    return g
+
+
+@torch.library.custom_op("infix_v1::mxfp8_matmul_prequant", mutates_args=())
+def _mxfp8_matmul_prequant_op(
+    x_q: torch.Tensor,
+    x_s: torch.Tensor,
+    w_t: torch.Tensor,
+    s_t: torch.Tensor,
+    use_1gmm_small_t: bool,
+    small_t_thresh: int,
+) -> torch.Tensor:
+    t = x_q.shape[0]
+    if use_1gmm_small_t and t <= small_t_thresh:
+        gl = _get_mxfp8_gl(t, x_q.device)
+        return torch_npu.npu_grouped_matmul(
+            [x_q],
+            [w_t.unsqueeze(0)],
+            scale=[s_t.unsqueeze(0)],
+            per_token_scale=[x_s],
+            group_list=gl,
+            split_item=2,
+            group_type=0,
+            output_dtype=torch.bfloat16,
+            scale_dtype=torch_npu.float8_e8m0fnu,
+            per_token_scale_dtype=torch_npu.float8_e8m0fnu,
+        )[0]
+    return torch_npu.npu_quant_matmul(
+        x_q,
+        w_t,
+        s_t,
+        scale_dtype=torch_npu.float8_e8m0fnu,
+        pertoken_scale=x_s,
+        pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+        output_dtype=torch.bfloat16,
+        group_sizes=[1, 1, 32],
     )
-    return x_q, x_s, res_2d.view(orig_shape)
+
+
+@_mxfp8_matmul_prequant_op.register_fake
+def _mxfp8_matmul_prequant_fake(
+    x_q: torch.Tensor,
+    x_s: torch.Tensor,
+    w_t: torch.Tensor,
+    s_t: torch.Tensor,
+    use_1gmm_small_t: bool,
+    small_t_thresh: int,
+) -> torch.Tensor:
+    return torch.empty((x_q.shape[0], w_t.shape[1]), dtype=torch.bfloat16, device=x_q.device)
+
+
+@torch.library.custom_op("infix_v1::mxfp8_linear", mutates_args=())
+def _mxfp8_linear_op(
+    x_2d: torch.Tensor,
+    w_t: torch.Tensor,
+    s_t: torch.Tensor,
+    use_1gmm_small_t: bool,
+    small_t_thresh: int,
+) -> torch.Tensor:
+    x_q, x_s = torch_npu.npu_dynamic_mx_quant(x_2d, dst_type=torch_npu.float8_e4m3fn)
+    return _mxfp8_matmul_prequant_op(x_q, x_s, w_t, s_t, use_1gmm_small_t, small_t_thresh)
+
+
+@_mxfp8_linear_op.register_fake
+def _mxfp8_linear_fake(
+    x_2d: torch.Tensor,
+    w_t: torch.Tensor,
+    s_t: torch.Tensor,
+    use_1gmm_small_t: bool,
+    small_t_thresh: int,
+) -> torch.Tensor:
+    return torch.empty((x_2d.shape[0], w_t.shape[1]), dtype=torch.bfloat16, device=x_2d.device)
 
 
 class InfixV1MXFP8Linear(nn.Module):
     """Adaptive MXFP8 Linear (`1GMM` for small T, `npu_quant_matmul` for large T) on Ascend 950PR.
 
-    Unlocks 3-in-1 SWA QKV (`N=17920`) at 2.75x-2.82x speedup over BF16 Q+KV, Dense FFN at
-    2.56x-2.86x, and `lm_head` at 1.99x when fed directly from `infix_v1_add_rms_norm_dynamic_mx_quant`.
+    Backed by `torch.library.custom_op` so `torch.compile` / Dynamo dynamic-shape tracing
+    has zero `ConstraintViolationError` and zero graph breaks, while device-keyed `_MXFP8_GL_CACHE`
+    remains safe across `.to(device)` migrations and cold `NPUGraph` captures (`B=1..32`).
     """
 
     def __init__(self, weight_bf16: torch.Tensor, use_1gmm_small_t: bool = True, small_t_thresh: int = 32) -> None:
@@ -742,54 +1068,57 @@ class InfixV1MXFP8Linear(nn.Module):
             wq, ws = torch_npu.npu_dynamic_mx_quant(weight_bf16.contiguous(), dst_type=torch_npu.float8_e4m3fn)
             self.w_t = nn.Parameter(wq.t().contiguous(), requires_grad=False)
             self.s_t = nn.Parameter(ws.transpose(0, 1).contiguous(), requires_grad=False)
-        self._gl_cache: dict[int, torch.Tensor] = {}
-        # Pre-populate common ACLGraph decode batch sizes to avoid cold H2D allocation during capture.
         if use_1gmm_small_t:
             dev = self.w_t.device
             for b in (1, 2, 4, 8, 16, 32):
                 if b <= small_t_thresh:
-                    self._gl_cache[b] = torch.tensor([b], dtype=torch.int64, device=dev)
-
-    def _get_gl(self, t: int, device: torch.device) -> torch.Tensor:
-        g = self._gl_cache.get(t)
-        if g is None:
-            g = torch.tensor([t], dtype=torch.int64, device=device)
-            self._gl_cache[t] = g
-        return g
+                    _get_mxfp8_gl(b, dev)
 
     def forward_prequant(self, x_q: torch.Tensor, x_s: torch.Tensor, orig_shape: tuple[int, ...]) -> torch.Tensor:
-        t = x_q.shape[0]
-        if self.use_1gmm_small_t and t <= self.small_t_thresh:
-            gl = self._get_gl(t, x_q.device)
-            out = torch_npu.npu_grouped_matmul(
-                [x_q],
-                [self.w_t.unsqueeze(0)],
-                scale=[self.s_t.unsqueeze(0)],
-                per_token_scale=[x_s],
-                group_list=gl,
-                split_item=2,
-                group_type=0,
-                output_dtype=torch.bfloat16,
-                scale_dtype=torch_npu.float8_e8m0fnu,
-                per_token_scale_dtype=torch_npu.float8_e8m0fnu,
-            )[0]
-        else:
-            out = torch_npu.npu_quant_matmul(
-                x_q,
-                self.w_t,
-                self.s_t,
-                scale_dtype=torch_npu.float8_e8m0fnu,
-                pertoken_scale=x_s,
-                pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
-                output_dtype=torch.bfloat16,
-                group_sizes=[1, 1, 32],
-            )
+        out = _mxfp8_matmul_prequant_op(
+            x_q,
+            x_s,
+            self.w_t,
+            self.s_t,
+            bool(self.use_1gmm_small_t),
+            int(self.small_t_thresh),
+        )
         return out.view(*orig_shape[:-1], self.out_features)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape
-        x_q, x_s = torch_npu.npu_dynamic_mx_quant(x.reshape(-1, self.in_features), dst_type=torch_npu.float8_e4m3fn)
-        return self.forward_prequant(x_q, x_s, orig_shape)
+        out = _mxfp8_linear_op(
+            x.reshape(-1, self.in_features),
+            self.w_t,
+            self.s_t,
+            bool(self.use_1gmm_small_t),
+            int(self.small_t_thresh),
+        )
+        return out.view(*orig_shape[:-1], self.out_features)
+
+
+@torch.library.custom_op("infix_v1::adaptive_mxfp8_linear", mutates_args=())
+def _adaptive_mxfp8_linear_op(
+    x_2d: torch.Tensor,
+    bf16_weight: torch.Tensor,
+    mx_w_t: torch.Tensor,
+    mx_s_t: torch.Tensor,
+    mxfp8_thresh: int,
+) -> torch.Tensor:
+    if x_2d.shape[0] >= mxfp8_thresh:
+        return _mxfp8_linear_op(x_2d, mx_w_t, mx_s_t, False, 0)
+    return torch.nn.functional.linear(x_2d, bf16_weight)
+
+
+@_adaptive_mxfp8_linear_op.register_fake
+def _adaptive_mxfp8_linear_fake(
+    x_2d: torch.Tensor,
+    bf16_weight: torch.Tensor,
+    mx_w_t: torch.Tensor,
+    mx_s_t: torch.Tensor,
+    mxfp8_thresh: int,
+) -> torch.Tensor:
+    return x_2d.new_empty((x_2d.shape[0], bf16_weight.shape[0]))
 
 
 class InfixV1AdaptiveMXFP8Linear(nn.Module):
@@ -797,6 +1126,7 @@ class InfixV1AdaptiveMXFP8Linear(nn.Module):
 
     Verified on Ascend950PR_9579 for `o_proj` and `share_expert`: avoids T=1/11 dynamic-quant
     overhead while saving -0.42 ms (-2.8%) at S=640 across 5 layers with <0.3 GiB extra weight HBM.
+    Dynamo-safe under dynamic token shapes via `infix_v1::adaptive_mxfp8_linear`.
     """
 
     def __init__(self, bf16_linear: nn.Module, mxfp8_thresh: int = 128) -> None:
@@ -806,6 +1136,16 @@ class InfixV1AdaptiveMXFP8Linear(nn.Module):
         self.mx_linear = InfixV1MXFP8Linear(bf16_linear.weight.data, use_1gmm_small_t=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if getattr(self.bf16_linear, "bias", None) is None:
+            orig_shape = x.shape
+            out = _adaptive_mxfp8_linear_op(
+                x.reshape(-1, orig_shape[-1]),
+                self.bf16_linear.weight,
+                self.mx_linear.w_t,
+                self.mx_linear.s_t,
+                self.mxfp8_thresh,
+            )
+            return out.view(*orig_shape[:-1], self.mx_linear.out_features)
         num_tokens = x.numel() // x.shape[-1]
         if num_tokens >= self.mxfp8_thresh:
             return self.mx_linear(x)
@@ -820,8 +1160,8 @@ def infix_v1_swiglu(x: torch.Tensor, limit: float = 0.0) -> torch.Tensor:
     return torch_npu.npu_swiglu(x, dim=-1)
 
 
-def infix_v1_swiglu_mx_quant(gu: torch.Tensor, limit: float = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
-    """CANN 9.3 native fused `SwiGLU (+ optional clamp limit=16.0) + Dynamic MXFP8 Quant` (~14-15us)."""
+@torch.library.custom_op("infix_v1::swiglu_mx_quant", mutates_args=())
+def _swiglu_mx_quant_op(gu: torch.Tensor, limit: float) -> tuple[torch.Tensor, torch.Tensor]:
     if limit > 0.0:
         return torch_npu.npu_swiglu_mx_quant(
             gu,
@@ -838,6 +1178,83 @@ def infix_v1_swiglu_mx_quant(gu: torch.Tensor, limit: float = 0.0) -> tuple[torc
         swiglu_mode=0,
         dst_type=torch_npu.float8_e4m3fn,
     )
+
+
+@_swiglu_mx_quant_op.register_fake
+def _swiglu_mx_quant_fake(gu: torch.Tensor, limit: float) -> tuple[torch.Tensor, torch.Tensor]:
+    t = gu.shape[0]
+    inter = gu.shape[-1] // 2
+    return (
+        torch.empty((t, inter), dtype=torch.float8_e4m3fn, device=gu.device),
+        torch.empty((t, inter // 64, 2), dtype=torch.uint8, device=gu.device),
+    )
+
+
+def infix_v1_swiglu_mx_quant(gu: torch.Tensor, limit: float = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
+    """CANN 9.3 native fused `SwiGLU (+ optional clamp limit=16.0) + Dynamic MXFP8 Quant` (~14-15us)."""
+    return _swiglu_mx_quant_op(gu, float(limit))
+
+
+@torch.library.custom_op("infix_v1::adaptive_mxfp8_mlp", mutates_args=())
+def _adaptive_mxfp8_mlp_op(
+    x_2d: torch.Tensor,
+    bf16_gu_w: torch.Tensor,
+    bf16_down_w: torch.Tensor,
+    mx_gu_w_t: torch.Tensor,
+    mx_gu_s_t: torch.Tensor,
+    mx_down_w_t: torch.Tensor,
+    mx_down_s_t: torch.Tensor,
+    mxfp8_thresh: int,
+    swiglu_limit: float,
+) -> torch.Tensor:
+    if x_2d.shape[0] >= mxfp8_thresh:
+        gu = _mxfp8_linear_op(x_2d, mx_gu_w_t, mx_gu_s_t, False, 0)
+        act_q, act_s = _swiglu_mx_quant_op(gu, swiglu_limit)
+        return _mxfp8_matmul_prequant_op(act_q, act_s, mx_down_w_t, mx_down_s_t, False, 0)
+    gu = torch.nn.functional.linear(x_2d, bf16_gu_w)
+    act = infix_v1_swiglu(gu, limit=swiglu_limit)
+    return torch.nn.functional.linear(act, bf16_down_w)
+
+
+@_adaptive_mxfp8_mlp_op.register_fake
+def _adaptive_mxfp8_mlp_fake(
+    x_2d: torch.Tensor,
+    bf16_gu_w: torch.Tensor,
+    bf16_down_w: torch.Tensor,
+    mx_gu_w_t: torch.Tensor,
+    mx_gu_s_t: torch.Tensor,
+    mx_down_w_t: torch.Tensor,
+    mx_down_s_t: torch.Tensor,
+    mxfp8_thresh: int,
+    swiglu_limit: float,
+) -> torch.Tensor:
+    return x_2d.new_empty((x_2d.shape[0], bf16_down_w.shape[0]))
+
+
+def infix_v1_adaptive_mxfp8_mlp(
+    x: torch.Tensor,
+    bf16_gu_w: torch.Tensor,
+    bf16_down_w: torch.Tensor,
+    gate_up_mx: InfixV1MXFP8Linear,
+    down_mx: InfixV1MXFP8Linear,
+    *,
+    mxfp8_thresh: int = 128,
+    swiglu_limit: float = 0.0,
+) -> torch.Tensor:
+    """Dynamo-safe token-count adaptive BF16/MXFP8 SwiGLU MLP (used by Shared Expert)."""
+    orig_shape = x.shape
+    out = _adaptive_mxfp8_mlp_op(
+        x.reshape(-1, orig_shape[-1]),
+        bf16_gu_w,
+        bf16_down_w,
+        gate_up_mx.w_t,
+        gate_up_mx.s_t,
+        down_mx.w_t,
+        down_mx.s_t,
+        int(mxfp8_thresh),
+        float(swiglu_limit),
+    )
+    return out.view(*orig_shape[:-1], down_mx.out_features)
 
 
 def infix_v1_swiglu_fp8_quant(gu: torch.Tensor, limit: float = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
@@ -867,43 +1284,39 @@ def infix_v1_swiglu_fp8_quant(gu: torch.Tensor, limit: float = 0.0) -> tuple[tor
     return torch_npu.npu_dynamic_quant(act, dst_type=torch_npu.float8_e4m3fn)
 
 
-def infix_v1_fused_moe_forward(
-    x: torch.Tensor,
+@torch.library.custom_op("infix_v1::fused_moe", mutates_args=())
+def _fused_moe_op(
+    x_2d: torch.Tensor,
     gate_weight: torch.Tensor,
     router_bias: torch.Tensor | None,
     w_gate_up: torch.Tensor,
     w_down: torch.Tensor,
-    *,
     num_experts: int,
     top_k: int,
-    routed_scaling_factor: float = 2.0,
-    norm_topk_prob: bool = True,
-    swiglu_limit: float = 0.0,
-    shared_out: torch.Tensor | None = None,
-    residual: torch.Tensor | None = None,
-    w_gate_up_scale: torch.Tensor | None = None,
-    w_down_scale: torch.Tensor | None = None,
-    quant_mode: str = "auto",
-    gate_weight_t: torch.Tensor | None = None,
-    router_precision: str = "hf32",
+    routed_scaling_factor: float,
+    norm_topk_prob: bool,
+    swiglu_limit: float,
+    shared_out_2d: torch.Tensor | None,
+    residual_2d: torch.Tensor | None,
+    w_gate_up_scale: torch.Tensor | None,
+    w_down_scale: torch.Tensor | None,
+    quant_mode: str,
+    gate_weight_t: torch.Tensor | None,
+    router_precision: str,
 ) -> torch.Tensor:
-    """Full CANN 9.3 fused MoE forward supporting `bf16`, `fp8`, `mxfp8`, and `w4a8_mxfp4`."""
-    orig_shape = x.shape
-    hd = orig_shape[-1]
-    x_2d = x.reshape(-1, hd)
+    hd = x_2d.shape[-1]
     num_tokens = x_2d.shape[0]
-
-    if quant_mode == "auto":
-        quant_mode = "fp8" if (w_gate_up_scale is not None and w_down_scale is not None) else "bf16"
 
     # Scoped HF32 (default: 3.47x faster @ T=640, 99.84%-100% real top-13 match) or exact FP32 fallback
     prev_hf32 = torch_npu.npu.matmul.allow_hf32
     torch_npu.npu.matmul.allow_hf32 = router_precision == "hf32"
-    if gate_weight_t is not None:
-        router_logits = torch.mm(x_2d.to(torch.float32), gate_weight_t)
-    else:
-        router_logits = x_2d.to(torch.float32) @ gate_weight.t().to(torch.float32)
-    torch_npu.npu.matmul.allow_hf32 = prev_hf32
+    try:
+        if gate_weight_t is not None:
+            router_logits = torch.mm(x_2d.to(torch.float32), gate_weight_t)
+        else:
+            router_logits = x_2d.to(torch.float32) @ gate_weight.t().to(torch.float32)
+    finally:
+        torch_npu.npu.matmul.allow_hf32 = prev_hf32
 
     topk_weights, topk_indices, _ = torch_npu.npu_moe_gating_top_k(
         router_logits,
@@ -943,7 +1356,7 @@ def infix_v1_fused_moe_forward(
         )
         ex_q = exp_i8.view(torch.float8_e4m3fn)
         scale_cols = hd // 32
-        ex_s = torch.empty((num_tokens * top_k, scale_cols // 2, 2), dtype=torch.uint8, device=x.device)
+        ex_s = torch.empty((num_tokens * top_k, scale_cols // 2, 2), dtype=torch.uint8, device=x_2d.device)
         _infix_v1_scatter_mx_scale_kernel[(min(_get_vector_core_num(), num_tokens * top_k),)](
             xs_in.view(num_tokens, scale_cols),
             row_idx,
@@ -985,7 +1398,7 @@ def infix_v1_fused_moe_forward(
             group_list_type=1,
             x_dtype=torch.float8_e4m3fn,
             weight_dtype=torch_npu.float4_e2m1fn_x2,
-            output_dtype=x.dtype,
+            output_dtype=x_2d.dtype,
         )[0]
         ac_q, ac_s = infix_v1_swiglu_mx_quant(gu, limit=swiglu_limit)
         down = torch_npu.npu_grouped_matmul(
@@ -1001,7 +1414,7 @@ def infix_v1_fused_moe_forward(
             group_list_type=1,
             x_dtype=torch.float8_e4m3fn,
             weight_dtype=torch_npu.float4_e2m1fn_x2,
-            output_dtype=x.dtype,
+            output_dtype=x_2d.dtype,
         )[0]
     elif quant_mode == "mxfp8":
         if not use_preroute_mx:
@@ -1032,7 +1445,7 @@ def infix_v1_fused_moe_forward(
                 split_item=3,
                 group_type=0,
                 group_list_type=1,
-                output_dtype=x.dtype,
+                output_dtype=x_2d.dtype,
                 scale_dtype=torch_npu.float8_e8m0fnu,
                 per_token_scale_dtype=torch_npu.float8_e8m0fnu,
             )[0]
@@ -1046,7 +1459,7 @@ def infix_v1_fused_moe_forward(
             split_item=3,
             group_type=0,
             group_list_type=gl_type,
-            output_dtype=x.dtype,
+            output_dtype=x_2d.dtype,
             scale_dtype=torch_npu.float8_e8m0fnu,
             per_token_scale_dtype=torch_npu.float8_e8m0fnu,
         )[0]
@@ -1061,7 +1474,7 @@ def infix_v1_fused_moe_forward(
             split_item=3,
             group_type=0,
             group_list_type=1,
-            output_dtype=x.dtype,
+            output_dtype=x_2d.dtype,
         )[0]
         ac_q, ac_s = infix_v1_swiglu_fp8_quant(gu, limit=swiglu_limit)
         down = torch_npu.npu_grouped_matmul(
@@ -1073,7 +1486,7 @@ def infix_v1_fused_moe_forward(
             split_item=3,
             group_type=0,
             group_list_type=1,
-            output_dtype=x.dtype,
+            output_dtype=x_2d.dtype,
         )[0]
     else:
         gu = torch_npu.npu_grouped_matmul(
@@ -1094,17 +1507,91 @@ def infix_v1_fused_moe_forward(
             group_list_type=1,
         )[0]
 
-    skip1 = shared_out.reshape(-1, hd) if shared_out is not None else None
-    skip2 = residual.reshape(-1, hd) if residual is not None else None
-    out = torch_npu.npu_moe_finalize_routing(
+    return torch_npu.npu_moe_finalize_routing(
         down,
-        skip1,
-        skip2,
+        shared_out_2d,
+        residual_2d,
         None,
-        topk_weights.to(x.dtype),
+        topk_weights.to(x_2d.dtype),
         row_idx,
         topk_idx_i32,
         drop_pad_mode=2,
+    )
+
+
+@_fused_moe_op.register_fake
+def _fused_moe_fake(
+    x_2d: torch.Tensor,
+    gate_weight: torch.Tensor,
+    router_bias: torch.Tensor | None,
+    w_gate_up: torch.Tensor,
+    w_down: torch.Tensor,
+    num_experts: int,
+    top_k: int,
+    routed_scaling_factor: float,
+    norm_topk_prob: bool,
+    swiglu_limit: float,
+    shared_out_2d: torch.Tensor | None,
+    residual_2d: torch.Tensor | None,
+    w_gate_up_scale: torch.Tensor | None,
+    w_down_scale: torch.Tensor | None,
+    quant_mode: str,
+    gate_weight_t: torch.Tensor | None,
+    router_precision: str,
+) -> torch.Tensor:
+    return torch.empty_like(x_2d)
+
+
+def infix_v1_fused_moe_forward(
+    x: torch.Tensor,
+    gate_weight: torch.Tensor,
+    router_bias: torch.Tensor | None,
+    w_gate_up: torch.Tensor,
+    w_down: torch.Tensor,
+    *,
+    num_experts: int,
+    top_k: int,
+    routed_scaling_factor: float = 2.0,
+    norm_topk_prob: bool = True,
+    swiglu_limit: float = 0.0,
+    shared_out: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+    w_gate_up_scale: torch.Tensor | None = None,
+    w_down_scale: torch.Tensor | None = None,
+    quant_mode: str = "auto",
+    gate_weight_t: torch.Tensor | None = None,
+    router_precision: str = "hf32",
+) -> torch.Tensor:
+    """Full CANN 9.3 fused MoE forward supporting `bf16`, `fp8`, `mxfp8`, and `w4a8_mxfp4`.
+
+    Wrapped via `torch.library.custom_op("infix_v1::fused_moe")` so `torch.compile` / Dynamo
+    dynamic-shape tracing has zero graph breaks and zero `npu_moe_init_routing_v2` SymInt errors.
+    """
+    orig_shape = x.shape
+    hd = orig_shape[-1]
+    x_2d = x.reshape(-1, hd)
+    if quant_mode == "auto":
+        quant_mode = "fp8" if (w_gate_up_scale is not None and w_down_scale is not None) else "bf16"
+    skip1 = shared_out.reshape(-1, hd) if shared_out is not None else None
+    skip2 = residual.reshape(-1, hd) if residual is not None else None
+    out = _fused_moe_op(
+        x_2d,
+        gate_weight,
+        router_bias,
+        w_gate_up,
+        w_down,
+        int(num_experts),
+        int(top_k),
+        float(routed_scaling_factor),
+        bool(norm_topk_prob),
+        float(swiglu_limit),
+        skip1,
+        skip2,
+        w_gate_up_scale,
+        w_down_scale,
+        str(quant_mode),
+        gate_weight_t,
+        str(router_precision),
     )
     return out.view(orig_shape)
 
@@ -1120,10 +1607,33 @@ def infix_v1_fia_v2_attention(
     learnable_sink: torch.Tensor | None = None,
     sliding_window: int | None = None,
     is_decode: bool = False,
+    actual_seq_kvlen: list[int] | None = None,
 ) -> torch.Tensor:
-    """Native BSND `npu_fused_infer_attention_score_v2` for FullAttn and SWA (192/128)."""
+    """Native BSND `npu_fused_infer_attention_score_v2` for FullAttn and SWA (192/128).
+
+    When `is_decode=True` and `actual_seq_kvlen` is provided (static BSND KV buffer), uses the
+    exact same `FIA_v2` kernel semantics as `aclgraph.py` (`sparse_mode=4, pre_tokens=sliding_window-1`
+    for SWA; `sparse_mode=0` for FullAttn) for 100% bit-exact Eager <-> ACLGraph parity across S>512.
+    """
     sink = learnable_sink.to(q.dtype) if learnable_sink is not None else None
     if is_decode:
+        if actual_seq_kvlen is not None:
+            cmask = get_fia_causal_mask(q.device) if sliding_window is not None else None
+            return torch_npu.npu_fused_infer_attention_score_v2(
+                q.contiguous(),
+                k,
+                v,
+                atten_mask=cmask,
+                actual_seq_kvlen=actual_seq_kvlen,
+                learnable_sink=sink,
+                num_query_heads=num_query_heads,
+                num_key_value_heads=num_key_value_heads,
+                softmax_scale=softmax_scale,
+                pre_tokens=(sliding_window - 1) if sliding_window is not None else 2147483647,
+                next_tokens=0,
+                input_layout="BSND",
+                sparse_mode=4 if sliding_window is not None else 0,
+            )[0]
         sk = k.shape[1]
         if sliding_window is not None and sk > sliding_window:
             k = k[:, -sliding_window:, :, :].contiguous()
