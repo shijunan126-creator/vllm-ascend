@@ -255,6 +255,21 @@ def _make_mini_vllm_config(*, max_model_len: int | None = 2048, vocab_size: int 
     )
 
 
+def test_kv_split_factor_exact_for_asymmetric_swa():
+    """Regression: float split factors truncated one K element off a 192:128 page."""
+    if not HAS_NPU:
+        pytest.skip("vllm_ascend.utils requires the NPU runtime")
+    from vllm_ascend.utils import calc_split_factor
+
+    factors = calc_split_factor([192, 128])
+    for page_bytes in (655360, 1310720, 12872581120):
+        k_bytes = int(page_bytes // factors[0])
+        v_bytes = int(page_bytes // factors[1])
+        assert k_bytes + v_bytes == page_bytes
+    assert int(655360 // factors[0]) == 393216
+    assert int(655360 // factors[1]) == 262144
+
+
 def test_rope_cache_sizes_to_vllm_max_model_len_over_32768():
     vllm_cfg = _make_mini_vllm_config(max_model_len=65536)
     m = infix_model.AscendInfixV1ForCausalLM(vllm_config=vllm_cfg)
@@ -472,4 +487,3 @@ def test_dynamo_dynamic_shapes_zero_graph_breaks_on_npu():
     g_cpu = ops._get_mxfp8_gl(7, torch.device("cpu"))
     g_npu = ops._get_mxfp8_gl(7, dev)
     assert g_cpu.device.type == "cpu" and g_npu.device.type == "npu"
-
