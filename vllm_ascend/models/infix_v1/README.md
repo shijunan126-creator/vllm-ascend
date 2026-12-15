@@ -118,15 +118,15 @@ Verified end-to-end on Ascend 950PR (`/workspace/venv-vllm`, `vllm==0.30.0`, `vl
 
 | Mode (Real `vllm.LLM`, 5L `[0..4]`) | Unprofiled Pure Decode (`(T64-T16)/48`) | Profiled Period (`with_stack=False`) | NPU Busy / Util | L0 `FIA_v2` `MEM_WAIT` Bubble | Rest-of-5L (~95 ops) Bubble | Inter-Step Host/vLLM Gap | 64-tok Parity |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Real vLLM Eager (`B=1`) | `3.882 ms` (`257.6 tok/s`) | `5.545 ms` | `2.032 ms` (**36.6%**) | `119.2 µs` | `2,238.0 µs` | `1,163.5 µs` | Ref |
-| **Real vLLM ACLGraph `FULL_DECODE_ONLY` (`B=1`)** | **`2.029 ms` (`492.8 tok/s`, `1.91×` Eager)** | **`2.220 ms`** | **`2.0225 ms` (91.1%)** | **`119.0 µs`** | **`13.5 µs`** | **`45.5 µs`** | **`64/64` (100%)** |
-| **Real vLLM ACLGraph `FULL_DECODE_ONLY` (`B=8`)** | `1.94–2.46 ms/step` (`3,250–4,118 tok/s`)* | `3.845 ms` (`2,081 tok/s`) | **`3.731 ms` (97.1%)** | **`2.0 µs`** | **`12.8 µs`** | **`33.3 µs`** | — |
+| Real vLLM Eager (`B=1`) | `3.511 ms` (`284.8 tok/s`) | `5.432 ms` | `2.026 ms` (**37.3%**) | `124.5 ?s` | `2,099.0 ?s` | `1,147.8 ?s` | Ref |
+| **Real vLLM ACLGraph `FULL_DECODE_ONLY` (`B=1`)** | **`2.033 ms` (`491.9 tok/s`, `1.73?` Eager)** | **`2.226 ms`** | **`2.0308 ms` (91.2%)** | **`122.0 ?s`** | **`13.0 ?s`** | **`72.8 ?s`** | **`64/64` (100%)** |
+| **Real vLLM ACLGraph `FULL_DECODE_ONLY` (`B=8`)** | `2.421 ms/step` (`3,304 tok/s`)* | `3.830 ms` (`2,089 tok/s`) | **`3.771 ms` (98.5%)** | **`2.0 ?s`** | **`13.8 ?s`** | **`33.2 ?s`** | ? |
 
-*\*On the 5-layer slice, steps 16–64 converge to a repetitive token loop where all 8 sequences route to the same 13 experts, so the unprofiled window varies with the collapsed routing (`1.94–2.46 ms/step`), whereas the profiled window (steps 2–23 across 8 distinct prompts) reflects diverse MoE routing (`3.845 ms/step`, `3.731 ms` NPU busy).*
+*\*On the 5-layer slice, steps 16?64 converge to a repetitive token loop where all 8 sequences route to the same 13 experts, so the unprofiled B=8 step depends on the collapsed routing (`1.94?2.46 ms/step`), whereas the profiled window (steps 2?23 across 8 distinct prompts) reflects diverse MoE routing (`3.830 ms/step`, `3.771 ms` NPU busy).*
 
-**Bubble note**: The unprofiled ACLGraph TPOT (`2.029 ms`) is within `~6.5 µs` (`0.3%`) of the profiled NPU busy time (`2.0225 ms`). The `119 µs` Layer-0 `FIA_v2` `MEM_WAIT` and `45.5 µs` inter-step gaps appear only while torch.profiler is active (it slows the host-side async task-update/engine steps); vLLM's async scheduling hides them in the unprofiled steady state. Both are fixed per-step overheads, so at 42 layers (~15–20 ms/step) even the profiled values are `<1%` of the period.
+**Bubble note**: In the final post-true-V profile (v6), unprofiled ACLGraph TPOT (`2.033 ms`) is within `~2.5 ?s` (`0.1%`) of the profiled NPU busy time (`2.0308 ms`). The `122 ?s` Layer-0 `FIA_v2` `MEM_WAIT` and `72.8 ?s` inter-step gaps appear only while torch.profiler is active (it slows the host-side async task-update/engine steps); vLLM's async scheduling hides them in the unprofiled steady state. Profiler-exposed host gaps vary run-to-run (earlier true-V runs measured `141.5 ?s` / `177.2 ?s`); the unprofiled TPOT stays `2.03 ms`. At 42 layers (~15?20 ms/step) even the profiled values are `<1%` of the period.
 
-> **Post true-V-cache note**: after the 128-wide SWA V cache / aligned-block change (`3ef701f`), unprofiled ACLGraph B=1 TPOT remains `2.033–2.040 ms`, while Eager varies `3.6–4.0 ms` due to host jitter; the profiled columns above were captured before that KV-layout change.
+> **Post true-V-cache note**: the table above is from the final profile (v6) with the 128-wide SWA V cache / aligned-block change (`3ef701f`); the KV-cache layout change did not alter the bubble picture.
 
 ## 4. Next Steps (Phase 3)
 1. **Multi-Card TP=8 / EP=8 Scaling** on full 42-layer 209B InfiX-V1-base weights (quantized `w4a8_mxfp4` or TP=8 MXFP8).
