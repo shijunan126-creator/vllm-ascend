@@ -34,7 +34,17 @@ Every adjacent operator pair in `InfiX-V1-base` was empirically benchmarked on 9
 | **Stage 5** (CANN Adj-Op Fusion, BF16) | `10.43 ms` (`20.6x`) | `27.07 ms` (`13.5x`) | `238.3 tok/s` (`25.9x`) | `40.68 GiB` | `0.999936` / `0.999934` (`top1=True`) |
 | **Stage 6b** (FP8 E4M3 MoE + Triton QKNorm+RoPE) | `6.39 ms` (`33.6x`) | `18.03 ms` (`20.3x`) | `229.8 tok/s` (`25.0x`) | `22.16 GiB` (-45.5%) | `0.999859` / `0.999924` (`top1=True`) |
 | **Stage 7a+** (Full MXFP8 + Strided-QKV Triton KVCache) | `5.88 ms` (`36.5x`) | `15.15 ms` (`24.2x`) | `372.9 tok/s` (`40.5x`) | `21.83 GiB` (-46.3%) | `0.999039` / `0.999392` (`top1=True`) |
+| **Stage 7a-Max** (Roofline-Saturated MXFP8: 56c Triton + HF32 Router + PreRouteMX) | **`5.83 ms` (`36.9x`)** | **`14.85 ms` (`24.7x`)** | **`441.7 tok/s` (1-step `2.26 ms`) / `371.7` (`gen`)** | `21.83 GiB` (-46.3%) | `0.998978` / `0.999398` (`top1=True`, Greedy `24/27`) |
 | **Stage 7b+** (W4A8-MXFP4 MoE + Full MXFP8 + Strided-QKV KVCache) | **`3.96 ms` (`54.3x`)** | **`11.53 ms` (`31.8x`)** | **`433.3 tok/s` (`47.1x`)** | **`12.54 GiB` (-69.2%)** | **`0.998250` / `0.999115` (`top1=True`)** |
+
+### 2.1.1 Ascend `950PR_9579` Per-Operator Hardware Roofline Saturation Audit (BF16 / MXFP8)
+Empirical chip ceiling (`Ascend950PR_9579`): **28 Cube / 56 Vector / 128 MB L2**, **1,451 GB/s HBM**, **373.3 TFLOPS (BF16)**, **745.0 TFLOPS (MXFP8)**, **4.57 µs** minimum kernel floor.
+- **Saturated at 91%–100% Roofline**: `Full/SWA QKV MXFP8` (`680–721 / 745 TFLOPS`), `Dense FFN MXFP8` (`728 TFLOPS`), `MoE GMM1/GMSQv2/GMM2 MXFP8 NZ` (`1,460–1,619 GB/s` = **100% HBM** across `T=1/11/640`), `LM Head MXFP8` (`1,593 GB/s` / `574 TFLOPS`), `Add+RMSNorm(+DynMXQuant)`, `npu_swiglu_mx_quant`, `finalize_routing`.
+- **3 Low-Utilization Gaps Closed in Stage 7a-Max**:
+  1. `Strided-QKV Triton`: 48c 3-branch (`68.3 / 104.0 µs`, 7.9% / 31.9% Eff) → 56c unmasked Token-Parallel + Small-T (**`15.7 / 37.7 µs`**, **4.35× / 2.76×**, **`1,216 GB/s` = 83.8% Peak HBM**).
+  2. `Router fp32 GEMM`: `83.2 µs` (14.2% Eff) → scoped `HF32` **`24.0 µs`** (**3.47×**, `99.84%–100%` real top-13 parity).
+  3. `MoE InitRouting + DynMXQuant`: adaptive pre-routing MXFP8 (`T>=128`, 56c scale scatter) **`107.4 → 66.6 µs`** (**1.61×**, bit-exact `1.000000`).
+- **Phase 1 vs Phase 2 Quantitative Boundary (`Decode T=1`, 5 layers)**: Sum of on-device kernels = **`1.90 ms`** (80.6% already at 95%–100% Roofline); Eager stream = **`2.25 ms`** (**`0.35 ms` = 15.6% pure eager launch bubbles**); `model.generate()` = **`2.69 ms/tok`** (**`+0.43 ms` Python loop**). Prefill `T=640`: on-device sum = `14.45 ms` vs Eager `14.85 ms` (**97.3%** efficiency). Phase 1 operator layer is saturated; remaining gains require Phase 2 ACLGraph / serving runtime.
 
 ### 2.2 3-Layer Archetype Verification (`[0, 1, 4]`, 11.51B params)
 
