@@ -66,7 +66,10 @@ Layers `[0, 1, 4]` cover all 3 layer archetypes (Dense+FullAttn, MoE+SWA `192/12
 ## 3. Phase 2: Updatable ACLGraph (`torch.npu.NPUGraph`) Adaptation (Verified on `Ascend950PR_9579`)
 
 ### 3.1 Architecture & Implementation
-- **`vllm-ascend` Native Graph Mode (`model.py`)**: `InfixV1Model` is decorated with `@support_torch_compile` with zero hot-path device-to-host syncs (`0` `.item()`/`.cpu()`/`.tolist()` calls), pre-populated `InfixV1MXFP8Linear._gl_cache` for cold-capture safety (`B=1..32`), and `ensure_rope_capacity(max_position)` host pre-allocation. Works directly with `vllm-ascend`'s `FULL_DECODE_ONLY` / `PIECEWISE` ACLGraph compiler.
+- **`vllm-ascend` Native Graph Mode & Auto Post-Load Hook (`model.py`)**:
+  - `AscendInfixV1ForCausalLM.process_weights_after_loading()` automatically activates Stage 7a-Max MXFP8 after checkpoint loading when `tensor_parallel_size == 1` and `quant_config is None` (controlled via `VLLM_ASCEND_INFIX_V1_STAGE7_MODE=mxfp8|fp8|w4a8_mxfp4|off`; idempotent across reloads; safely skipped / guarded against `TP > 1` so multi-rank TP never bypasses `RowParallelLinear` all-reduce).
+  - `InfixV1Model` is decorated with `@support_torch_compile`, sizes its precomputed RoPE tables from `vllm_config.model_config.max_model_len` (supporting `> 32768` with zero hot-path `.item()`/`.cpu()`/`.tolist()` syncs), and aligns `compute_logits()` with `LogitsProcessor` (`org_vocab_size` trim, `scale`, `soft_cap`).
+  - **Path Boundary Note**: `AscendInfixV1ForCausalLM.forward()` routes attention through `vllm.Attention` (PagedKV, where SWA layers currently zero-pad `v_head_dim 128→192`), whereas the `5.83 ms / 14.43 ms / 2.146 ms` benchmark figures below measure the direct static BSND `FIA_v2` path exposed via `aclgraph.InfixV1ACLGraphRunner`.
 - **Standalone / BSND Updatable ACLGraph Runtime (`aclgraph.py`)**:
   - Captures the entire Stage 7a-Max hybrid decode step (`Dense FFN + 3×SWA + 1×FullAttn + MXFP8 MoE + LM Head`) in ONE `torch.npu.NPUGraph` (with optional `super_kernel_optimize()`).
   - Updates per-sequence `actual_seq_kvlen` dynamically without recapture via CANN 9.3 `ExternalEvent` + `graph_task_group_begin/end` + `graph_task_update_begin/end` on an async `update_stream` (`replay() -> update()` hides 83% of CPU update latency on 5L and >99% on 42L).

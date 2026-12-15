@@ -37,6 +37,7 @@ Phase 2 ACLGraph adaptation (Ascend 950PR, CANN 9.3.0-beta.2):
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable
 from typing import Any
 
@@ -129,12 +130,24 @@ class InfixV1MLP(nn.Module):
         self,
         mode: str = "always",
         *,
-        small_t_thresh_gu: int = 4,
-        small_t_thresh_down: int = 16,
+        small_t_thresh_gu: int = 32,
+        small_t_thresh_down: int = 32,
         adaptive_thresh: int = 128,
     ) -> None:
-        """Enable Stage 7 MXFP8 MLP (`always` for Dense L0; `adaptive` at T>=128 for Shared Expert)."""
+        """Enable Stage 7 MXFP8 MLP (`always` for Dense L0; `adaptive` at T>=128 for Shared Expert).
+
+        Idempotent and guarded for `tensor_parallel_size == 1` (since `down_mx` bypasses
+        `RowParallelLinear`'s TP all-reduce).
+        """
         assert mode in ("always", "adaptive")
+        if get_tensor_model_parallel_world_size() != 1:
+            raise NotImplementedError(
+                "InfixV1MLP MXFP8 fast path requires tensor_parallel_size == 1 "
+                "(down_mx bypasses RowParallelLinear TP all-reduce)."
+            )
+        if self.mxfp8_mode == mode and self.gate_up_mx is not None and self.down_mx is not None:
+            self.mxfp8_adaptive_thresh = int(adaptive_thresh)
+            return
         self.mxfp8_mode = mode
         self.mxfp8_adaptive_thresh = int(adaptive_thresh)
         use_1gmm = mode == "always"
@@ -253,6 +266,13 @@ class InfixV1MoEBlock(nn.Module):
 
         if mode not in ("fp8", "mxfp8", "w4a8_mxfp4"):
             raise ValueError(f"Unsupported MoE quant mode: {mode}")
+        if self.moe_quant_mode == mode:
+            return
+        if self.moe_quant_mode != "bf16":
+            raise RuntimeError(
+                f"MoE experts are already quantized to '{self.moe_quant_mode}'; "
+                f"cannot re-quantize in-place to '{mode}' without reloading BF16 weights."
+            )
 
         with torch.no_grad():
             self._gate_weight_t = self.gate_weight.t().float().contiguous()
@@ -463,14 +483,20 @@ class InfixV1Attention(nn.Module):
         self.o_proj_adaptive: InfixV1AdaptiveMXFP8Linear | None = None
 
     def enable_mxfp8(self, adaptive_o_proj: bool = True, adaptive_thresh: int = 128) -> None:
-        """Enable Stage 7a-Max 3-in-1 MXFP8 QKV (1GMM/QMM) + Strided-QKV Triton + Adaptive MXFP8 o_proj."""
-        if self.qkv_proj is not None:
-            w_qkv = self.qkv_proj.weight.data
-        else:
-            assert self.q_proj is not None and self.kv_proj is not None
-            w_qkv = torch.cat([self.q_proj.weight.data, self.kv_proj.weight.data], dim=0)
-        self.qkv_mx = InfixV1MXFP8Linear(w_qkv, use_1gmm_small_t=True, small_t_thresh=32)
-        if adaptive_o_proj and get_tensor_model_parallel_world_size() == 1:
+        """Enable Stage 7a-Max 3-in-1 MXFP8 QKV (1GMM/QMM) + Strided-QKV Triton + Adaptive MXFP8 o_proj.
+
+        Idempotent and guarded for `tensor_parallel_size == 1`.
+        """
+        if get_tensor_model_parallel_world_size() != 1:
+            raise NotImplementedError("InfixV1Attention MXFP8 fast path requires tensor_parallel_size == 1.")
+        if self.qkv_mx is None:
+            if self.qkv_proj is not None:
+                w_qkv = self.qkv_proj.weight.data
+            else:
+                assert self.q_proj is not None and self.kv_proj is not None
+                w_qkv = torch.cat([self.q_proj.weight.data, self.kv_proj.weight.data], dim=0)
+            self.qkv_mx = InfixV1MXFP8Linear(w_qkv, use_1gmm_small_t=True, small_t_thresh=32)
+        if adaptive_o_proj and self.o_proj_adaptive is None:
             self.o_proj_adaptive = InfixV1AdaptiveMXFP8Linear(self.o_proj, mxfp8_thresh=adaptive_thresh)
 
     def _finish_attn_and_o_proj(
@@ -622,13 +648,20 @@ class InfixV1DecoderLayer(nn.Module):
         adaptive_thresh: int = 128,
         router_precision: str = "hf32",
     ) -> None:
-        """Wire all Stage 7a-Max Roofline-saturated MXFP8 ops into this decoder layer."""
+        """Wire all Stage 7a-Max Roofline-saturated MXFP8 ops into this decoder layer.
+
+        Idempotent and guarded for `tensor_parallel_size == 1`.
+        Note: `self_attn` continues using vLLM's PagedAttention backend (`vllm.Attention`);
+        standalone static BSND `FIA_v2` decode is provided separately via `aclgraph.InfixV1ACLGraphRunner`.
+        """
+        if get_tensor_model_parallel_world_size() != 1:
+            raise NotImplementedError("InfixV1DecoderLayer Stage 7 MXFP8 requires tensor_parallel_size == 1.")
         self.self_attn.enable_mxfp8(adaptive_o_proj=adaptive_o_shared, adaptive_thresh=adaptive_thresh)
         if self.is_moe_layer:
             assert self.moe is not None
             self.moe.router_precision = router_precision
             self.moe.quantize_experts(mode=moe_mode)
-            if adaptive_o_shared and get_tensor_model_parallel_world_size() == 1:
+            if adaptive_o_shared:
                 self.moe.share_expert.enable_mxfp8(mode="adaptive", adaptive_thresh=adaptive_thresh)
         else:
             assert self.mlp is not None
@@ -702,7 +735,12 @@ class InfixV1Model(nn.Module):
         else:
             self.embed_tokens = PPMissingLayer()
 
-        max_pos = min(int(getattr(config, "max_position_embeddings", 8192)), 32768)
+        cfg_max_pos = int(getattr(config, "max_position_embeddings", 8192))
+        vllm_max_len = getattr(vllm_config.model_config, "max_model_len", None)
+        if vllm_max_len is not None and int(vllm_max_len) > 0:
+            max_pos = int(vllm_max_len)
+        else:
+            max_pos = min(cfg_max_pos, 32768)
         self.full_rope = InfixV1PrecomputedRoPE(
             head_dim=int(config.head_dim),
             partial_rotary_factor=float(getattr(config, "partial_rotary_factor", 0.5)),
@@ -782,6 +820,7 @@ class AscendInfixV1ForCausalLM(nn.Module, SupportsPP):
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         self.config = config
+        self._quant_config = quant_config
         self.model = InfixV1Model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(
@@ -795,6 +834,24 @@ class AscendInfixV1ForCausalLM(nn.Module, SupportsPP):
             self.lm_head = PPMissingLayer()
         self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
         self.lm_head_mx: InfixV1MXFP8Linear | None = None
+        self._stage7_enabled: bool = False
+        self._stage7_moe_mode: str | None = None
+
+    def process_weights_after_loading(self) -> None:
+        """vLLM post-load hook: activate Stage 7a-Max MXFP8 automatically on single-rank Ascend 950PR.
+
+        Controlled via `VLLM_ASCEND_INFIX_V1_STAGE7_MODE` (`mxfp8` default | `fp8` | `w4a8_mxfp4` | `off`).
+        Skipped automatically when an external `quant_config` is supplied or `tensor_parallel_size > 1`
+        so multi-GPU TP runs stay on TP-safe `RowParallelLinear` BF16 without silent accuracy bugs.
+        """
+        mode = os.environ.get("VLLM_ASCEND_INFIX_V1_STAGE7_MODE", "mxfp8").strip().lower()
+        if mode in ("", "off", "none", "bf16", "0", "false"):
+            return
+        if self._quant_config is not None:
+            return
+        if get_tensor_model_parallel_world_size() != 1:
+            return
+        self.enable_stage7_mxfp8(moe_mode=mode)
 
     def enable_stage7_mxfp8(
         self,
@@ -805,7 +862,22 @@ class AscendInfixV1ForCausalLM(nn.Module, SupportsPP):
         router_precision: str = "hf32",
         mxfp8_lm_head: bool = True,
     ) -> None:
-        """Activate full Stage 7a-Max Roofline-saturated MXFP8 serving path across all layers & lm_head."""
+        """Activate full Stage 7a-Max Roofline-saturated MXFP8 serving path across all layers & lm_head.
+
+        Idempotent and requires `tensor_parallel_size == 1`. Must be invoked after weights are loaded
+        (called automatically by vLLM via `process_weights_after_loading()`).
+        """
+        if get_tensor_model_parallel_world_size() != 1:
+            raise NotImplementedError(
+                "AscendInfixV1ForCausalLM.enable_stage7_mxfp8 requires tensor_parallel_size == 1."
+            )
+        if self._stage7_enabled:
+            if self._stage7_moe_mode != moe_mode:
+                raise RuntimeError(
+                    f"Stage 7 MXFP8 is already enabled with moe_mode='{self._stage7_moe_mode}'; "
+                    f"cannot switch to '{moe_mode}' without reloading weights."
+                )
+            return
         for layer in self.model.layers[self.model.start_layer : self.model.end_layer]:
             layer.enable_stage7_mxfp8(
                 moe_mode=moe_mode,
@@ -813,8 +885,10 @@ class AscendInfixV1ForCausalLM(nn.Module, SupportsPP):
                 adaptive_thresh=adaptive_thresh,
                 router_precision=router_precision,
             )
-        if mxfp8_lm_head and get_pp_group().is_last_rank and get_tensor_model_parallel_world_size() == 1:
+        if mxfp8_lm_head and get_pp_group().is_last_rank and self.lm_head_mx is None:
             self.lm_head_mx = InfixV1MXFP8Linear(self.lm_head.weight.data, use_1gmm_small_t=False)
+        self._stage7_enabled = True
+        self._stage7_moe_mode = moe_mode
 
     def forward(
         self,
@@ -826,8 +900,30 @@ class AscendInfixV1ForCausalLM(nn.Module, SupportsPP):
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        if self.lm_head_mx is not None:
-            return self.lm_head_mx(hidden_states)
+        """Compute vocabulary logits with `LogitsProcessor`-equivalent vocab trimming, scaling, and soft-cap.
+
+        Note: In vLLM serving, `compute_logits` is invoked only on sampled last-token hidden states
+        (typically `B` rows rather than full prefill `T`), so quantizing `hidden_states` here (~11us)
+        is cheaper than quantizing all prefill tokens in `InfixV1Model.forward()`. The standalone
+        single-token BSND runner (`InfixV1ACLGraphRunner`) reuses final-norm MXFP8 outputs directly.
+        """
+        if (
+            self.lm_head_mx is not None
+            and get_tensor_model_parallel_world_size() == 1
+            and getattr(self.lm_head, "bias", None) is None
+            and not getattr(self.logits_processor, "logits_as_input", False)
+        ):
+            logits = self.lm_head_mx(hidden_states)
+            org_vocab_size = getattr(self.logits_processor, "org_vocab_size", None)
+            if org_vocab_size is not None and logits.shape[-1] > org_vocab_size:
+                logits = logits[..., :org_vocab_size]
+            scale = getattr(self.logits_processor, "scale", 1.0)
+            if scale != 1.0:
+                logits = logits * scale
+            soft_cap = getattr(self.logits_processor, "soft_cap", None)
+            if soft_cap is not None:
+                logits = torch.tanh(logits / soft_cap) * soft_cap
+            return logits
         return self.logits_processor(self.lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
