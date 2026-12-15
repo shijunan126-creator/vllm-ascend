@@ -24,11 +24,18 @@ Every adjacent operator pair in `InfiX-V1-base` was empirically benchmarked on 9
 
 Layers `[0, 1, 4]` cover all 3 layer archetypes (Dense+FullAttn, MoE+SWA `192/128`, MoE+FullAttn `128/128`) using official pretrained weights from `InfiX-ai/InfiX-V1-base`:
 
-| Stage | Prefill `S=11` | Prefill `S=640 (>512)` | Decode `32 tok` (KV Cache) | `cos(fp64)` vs Stage 0 (`S=11` / `S=640`) |
-| :--- | :---: | :---: | :---: | :---: |
-| **Stage 0** (PyTorch Eager) | `79.29 ms` (`1.0x`) | `133.39 ms` (`1.0x`) | `20.85 tok/s` (`1.0x`) | Reference |
-| **Stage 4** (CANN Fused Ops, BNSD) | `7.00 ms` (`11.3x`) | `15.93 ms` (`8.4x`) | `172.68 tok/s` (`8.3x`) | `0.999988` / `0.999976` (`top1=True`) |
-| **Stage 5** (Deep Adjacent-Op Fusion) | **`5.10 ms` (`15.5x`)** | **`13.99 ms` (`9.5x`)** | **`360.82 tok/s` (`17.3x`)** | **`0.999987` / `0.999977` (`top1=True`)** |
+| Stage | Prefill `S=11` | Prefill `S=640 (>512)` | Decode `32 tok` (KV Cache) | HBM | `cos(fp64)` vs Stage 0 (`S=11` / `S=640`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Stage 0** (PyTorch Eager) | `78.11 ms` (`1.0x`) | `112.24 ms` (`1.0x`) | `22.2 tok/s` (`1.0x`) | `21.61 GiB` | Reference |
+| **Stage 4** (CANN Fused Ops, BNSD) | `7.00 ms` (`11.3x`) | `15.93 ms` (`8.4x`) | `172.7 tok/s` (`8.3x`) | `21.63 GiB` | `0.999988` / `0.999976` (`top1=True`) |
+| **Stage 5** (Adjacent-Op Fusion, BF16) | `5.09 ms` (`15.3x`) | `14.01 ms` (`8.0x`) | `359.5 tok/s` (`16.2x`) | `21.62 GiB` | `0.999987` / `0.999977` (`top1=True`) |
+| **Stage 6a** (+Persistent Triton QKNorm+RoPE, BF16) | `4.97 ms` (`15.7x`) | `13.85 ms` (`8.1x`) | `368.6 tok/s` (`16.6x`) | `21.62 GiB` | `0.999986` / `0.999975` (`top1=True`) |
+| **Stage 6b** (+FP8 E4M3 MoE + Triton SwiGLU+FP8Q) | **`3.36 ms` (`23.2x`)** | **`9.83 ms` (`11.4x`)** | **`424.4 tok/s` (`19.1x`)** | **`12.35 GiB` (-43%)** | **`0.999917` / `0.999968` (`top1=True`)** |
+
+### Custom Triton-Ascend 3.6 Kernel Benchmarks on Ascend 950PR
+- **Persistent-Core 2D `QKNorm + fp32 Partial RoPE`** (`_infix_v1_qknorm_rope_persistent_kernel`): wins **10/10** sequence lengths (`S=1..2048`) by **1.44x–7.46x** over CANN Stage 5 (`0.108→0.018 ms` FullAttn, `0.121→0.018 ms` SWA, `cos=1.000000`, bit-exact `max=0.0` at `S=1`).
+- **Fused `SwiGLU (+ limit=16.0) + FP8 E4M3 Quant`** (`_infix_v1_swiglu_fp8_quant_kernel`): **1.52x** faster at `S=11` (`0.021→0.014 ms`, `deq_cos=0.999923`), with adaptive dispatch to CANN `npu_swiglu + npu_dynamic_quant` for `T > 512, limit == 0`.
+- **FP8 E4M3 MoE** empirically beat `npu_grouped_matmul_swiglu_quant_v2` by 6%–12% on CANN 9.3.0-beta.2 (`0.189/0.950/2.791 ms` vs `0.201/1.008/3.135 ms`, **1.70x–1.86x** over BF16) while natively supporting `swiglu_limits=16.0`.
 
 ## 3. Phase 2 Roadmap (Next)
 1. **Quantized MoE Fusions (W8A8 / FP8 / MXFP8 on 950PR)** using `npu_grouped_matmul_swiglu_quant_v2` and `npu_grouped_matmul_finalize_routing` to break the ~1.7 TB/s `bf16` HBM bandwidth roofline of `GMM1 + GMM2`.
