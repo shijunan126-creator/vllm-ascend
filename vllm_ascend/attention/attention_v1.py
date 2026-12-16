@@ -568,13 +568,26 @@ class FIAParamProvider:
 @dataclass(frozen=True, slots=True)
 class FIAV2ParamProvider:
     layer_name: str | None
+    sliding_window: int | None = None
 
     def resolve(self, attn_metadata) -> dict[str, Any]:
         metadata = attn_metadata[self.layer_name]
-        return {
+        params = {
             "actual_seq_qlen": metadata.actual_seq_lengths_q,
             "actual_seq_kvlen": metadata.seq_lens_list,
         }
+        # A genuine single-token decode batch has one query token per request
+        # and attends to its whole cached prefix, so causal masking is
+        # implicit. FIA v2 graph-task updates can rebind atten_mask and
+        # sparse_mode; SWA and multi-token replays keep the captured mask.
+        if self.sliding_window is None:
+            if getattr(metadata, "max_query_len", 0) == 1:
+                params["atten_mask"] = None
+                params["sparse_mode"] = 0
+            else:
+                params["atten_mask"] = metadata.attn_mask
+                params["sparse_mode"] = 3
+        return params
 
 
 @dataclass(frozen=True, slots=True)
@@ -1001,7 +1014,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 "workspace": workspace,
                 "out": [fia_out, softmax_lse],
             },
-            FIAV2ParamProvider(self._layer_name),
+            FIAV2ParamProvider(self._layer_name, self.sliding_window),
         )
         if need_v_copy:
             output_view[:, :, : self.head_size_v].copy_(fia_out)
