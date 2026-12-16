@@ -134,7 +134,15 @@ Verified end-to-end on Ascend 950PR (`/workspace/venv-vllm`, `vllm==0.30.0`, `vl
 
 **W4A8 serving-path known issue (2026-12-16)**: with `VLLM_ASCEND_INFIX_V1_STAGE7_MODE=w4a8_mxfp4`, real vLLM graph-mode initialization currently fails in `profile_run` with `KeyError: '_w_gate_up_view'` (the transposed FP4 views are exposed as plain module attributes to Dynamo). The standalone Stage 7b+ harness works; the graph path needs this fixed and re-validated (TPOT + 64-token parity) before w4a8 can be used for serving.
 
-## 4. Next Steps (Phase 3)
+## 4. Phase 3 Single-Card Sharding Pre-Study (S2, 2026-12-16)
+
+Rank-0 component ACLGraph benchmark on the 5-layer slice, no collectives:
+- At global batch `G=2048/4096` (`DP8` local `b=256/512`), **Plan B (DP8-attention + EP8-MoE)** is `1.17/2.80 ms/step` cheaper than **Plan A (TP8-attention + EP8-MoE)** before communication; Plan B is the correct main path for multi-request large-batch serving.
+- At `G=1..64`, Plan A compute is `0.48-0.55 ms/step` cheaper, but it needs 5 attention all-reduces + 1 dense all-reduce + 1 lm_head all-gather; break-even is `~68-78 us` per extra collective (or `~95-109 us` if only attention ARs are counted). Real 8-rank AR latency is still required before considering Plan A / hybrid C.
+- EP8 local 36-expert MoE core (GMM1 + SwiGLU-MX quant + GMM2) is already near its weight-read floor at `~1.6-1.7 ms / 4 layers` for `G=256..1024` (`b=32..128`), then grows to `2.1/2.8 ms` at `G=2048/4096`. Routing on 4096 real hidden states shows max/avg rank load `1.2-1.6x` at `G>=64` (hot ranks 3/7).
+- No HCCL was measured; Plan A's TP attention/dense/lm_head sharding and Plan B's EP-only refactor are not implemented yet.
+
+## 5. Next Steps (Phase 3)
 1. **Multi-Card TP=8 / EP=8 Scaling** on full 42-layer 209B InfiX-V1-base weights (quantized `w4a8_mxfp4` or TP=8 MXFP8).
 2. **Scheduler granularity trade-off**: the aligned SWA/Full block sizes `[640, 256, 256]` raise the scheduler LCM block from 384 to 1280. V-cache V padding is gone; for many short concurrent requests consider vLLM's block-outermost packed layout (heterogeneous pages without padding) or a model with less extreme page ratios.
 3. **Training-Side Operators**: resolve `npu_fusion_attention(..., sink=...)` `cos=0.983` parity gap and validate 5-layer real-weight forward+backward+AdamW training.
