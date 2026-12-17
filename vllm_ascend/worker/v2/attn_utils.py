@@ -19,6 +19,7 @@
 
 
 import math
+import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -840,8 +841,8 @@ def _allocate_sparse_c8_indexer_tensors(
     Both returned tensors are logical views into the same underlying storage:
 
         sparse_c8_raw
-            â”œâ”€â”€ dsa_k_tensor        int8 raw bytes
-            â””â”€â”€ dsa_k_scale_tensor  scale dtype raw bytes stored as int8 view
+            ©À©¤©¤ dsa_k_tensor        int8 raw bytes
+            ©¸©¤©¤ dsa_k_scale_tensor  scale dtype raw bytes stored as int8 view
 
     `dsa_k_scale_tensor` is still returned as int8 raw storage. Later reshape
     code should continue to use:
@@ -915,22 +916,30 @@ def _uses_single_raw_mla_cache(
 
 
 def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable[KVCacheSpec]) -> bool:
-    """Keep Gemma 4's budget and the V2 runner on the same dense layout.
+    """Keep Gemma 4 and InfiX-V1's budget and the V2 runner on the same dense layout.
 
     Equal physical pages let full and sliding-window groups overlay the same
     pool even when their head dimensions and tokens per block differ. Keep
     specialized/quantized caches and distributed transfer on their existing
-    allocation paths. Limit this regression fix to Gemma 4 so other models
+    allocation paths. InfiX groups additionally have unequal K/V widths; their
+    per-layer raw slices are reshaped into page-strided K/V views. Other models
     retain their existing allocation behavior.
     """
     model_config = getattr(vllm_config, "model_config", None)
     text_config = getattr(model_config, "hf_text_config", None)
-    if getattr(text_config, "model_type", None) != "gemma4_text":
+    model_type = getattr(text_config, "model_type", None)
+    if model_type == "infix_v1" and os.environ.get("INFIX_ENABLE_SHARED_KV", "0") != "1":
+        return False
+    if model_type not in ("gemma4_text", "infix_v1"):
         return False
     if vllm_config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16"):
         return False
     specs = tuple(specs)
-    if {type(spec) for spec in specs} != {FullAttentionSpec, SlidingWindowSpec}:
+    if not (
+        any(isinstance(spec, FullAttentionSpec) for spec in specs)
+        and any(isinstance(spec, SlidingWindowSpec) for spec in specs)
+        and all(isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)) for spec in specs)
+    ):
         return False
     if vllm_config.kv_transfer_config is not None:
         return False
@@ -943,7 +952,6 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
     return len({spec.page_size_bytes for spec in specs}) == 1 and all(
         spec.dtype in (torch.float16, torch.bfloat16)
         and spec.kv_quant_mode == KVQuantMode.NONE
-        and spec.head_size == spec.head_size_v
         and spec.page_size_bytes == spec.real_page_size_bytes
         and spec.tokens_per_state == 1
         and spec.num_head_slots is None
@@ -955,13 +963,16 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
 def allocate_shared_attention_kv_cache(
     kv_cache_config: KVCacheConfig,
     allocate: Callable[[int], torch.Tensor],
-) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+) -> dict[str, torch.Tensor | tuple[torch.Tensor, torch.Tensor]]:
     """Materialize overlay descriptors as contiguous K/V views of one pool.
 
     Groups share block IDs from one scheduler pool, so the same ID cannot be
     live in two groups at once. Split each layer slot into K and V halves;
     equal, unpadded pages and equal K/V widths make this mapping identical
     across groups while preserving the contiguous layout required by PA.
+    InfiX has unequal K/V widths and different K-page offsets per group, so it
+    returns one raw layer slice per layer; the V2 reshape builds per-page
+    strided K/V views (K at page start, V at the layer's K-page boundary).
     Upstream constructs the layer coverage, offsets and allocation bounds.
     Check only the shared backing and contiguous strides required here:
     upstream permits alignment padding that this K/V split cannot consume.
@@ -990,13 +1001,40 @@ def allocate_shared_attention_kv_cache(
                 raise ValueError(f"Invalid shared attention KV cache descriptor for {name}.")
             regions[name] = (start, layer_size)
     backing = allocate(backing_size)
-    return {
-        name: (
-            backing[start : start + layer_size // 2],
-            backing[start + layer_size // 2 : start + layer_size],
+    vllm_config = get_current_vllm_config()
+    text_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+    if getattr(text_config, "model_type", None) == "infix_v1":
+        return {
+            name: backing[start : start + layer_size]
+            for name, (start, layer_size) in regions.items()
+        }
+    views: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    for name, (start, layer_size) in regions.items():
+        spec = specs[name]
+        k_size = (
+            kv_cache_config.num_blocks
+            * spec.block_size
+            * spec.num_kv_heads
+            * spec.head_size
+            * spec.dtype.itemsize
         )
-        for name, (start, layer_size) in regions.items()
-    }
+        v_size = (
+            kv_cache_config.num_blocks
+            * spec.block_size
+            * spec.num_kv_heads
+            * spec.head_size_v
+            * spec.dtype.itemsize
+        )
+        if k_size + v_size != layer_size:
+            raise ValueError(
+                f"Shared attention KV cache K/V plane sizes do not add up for {name}: "
+                f"{k_size} + {v_size} != {layer_size}."
+            )
+        views[name] = (
+            backing[start : start + k_size],
+            backing[start + k_size : start + layer_size],
+        )
+    return views
 
 
 def _allocate_kv_cache(
@@ -1645,6 +1683,11 @@ def _reshape_kv_cache_v2(
         kv_cache_config.kv_cache_groups,
         kv_cache_config.num_blocks,
     )
+    text_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+    infix_shared_pool = (
+        getattr(text_config, "model_type", None) == "infix_v1"
+        and can_share_full_and_sliding_kv_cache(vllm_config, layer_kv_cache_spec.values())
+    )
     for group in attn_groups:
         if group.kv_cache_group_id >= len(kernel_block_sizes):
             continue
@@ -1668,6 +1711,37 @@ def _reshape_kv_cache_v2(
                 continue
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
+
+            if infix_shared_pool and isinstance(kv_cache_spec, AttentionSpec):
+                raw_cache = kv_cache_raw_tensors[layer_name]
+                if not isinstance(raw_cache, torch.Tensor):
+                    raise ValueError(
+                        f"InfiX shared attention cache {layer_name} requires one raw allocation."
+                    )
+                if kernel_block_size != kv_cache_spec.block_size:
+                    raise ValueError(
+                        "InfiX shared attention requires kernel_block_size == spec.block_size; "
+                        f"got {kernel_block_size} != {kv_cache_spec.block_size} for {layer_name}."
+                    )
+                k_shape = (
+                    kv_cache_config.num_blocks,
+                    kv_cache_spec.block_size,
+                    kv_cache_spec.num_kv_heads,
+                    kv_cache_spec.head_size,
+                )
+                v_shape = (
+                    kv_cache_config.num_blocks,
+                    kv_cache_spec.block_size,
+                    kv_cache_spec.num_kv_heads,
+                    kv_cache_spec.head_size_v,
+                )
+                kv_caches[layer_name] = create_cache_component_views(
+                    raw_cache,
+                    (k_shape, v_shape),
+                    (kv_cache_spec.dtype, kv_cache_spec.dtype),
+                    kv_cache_spec.page_size_bytes,
+                )
+                continue
 
             if type(kv_cache_spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
                 raw_cache = kv_cache_raw_tensors[layer_name]

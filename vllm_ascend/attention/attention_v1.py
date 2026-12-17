@@ -15,6 +15,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import os
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
@@ -148,6 +149,17 @@ class AscendAttentionBackend(AttentionBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
+        vllm_config = get_current_vllm_config_or_none()
+        text_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+        if (
+            getattr(text_config, "model_type", None) == "infix_v1"
+            and os.environ.get("INFIX_ENABLE_SHARED_KV", "0") == "1"
+        ):
+            # The shared Full/SWA pool stores K and V at different offsets
+            # inside each physical page.  Keep the kernel block equal to the
+            # scheduler block so a block-table entry addresses one such page
+            # (Full 640, SWA 256) and simple page-strided views stay valid.
+            return [128, 256, 640]
         return [128]
 
 
@@ -1445,7 +1457,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if self.key_cache is None:
             self._bind_kv_caches(kv_cache)
 
-        if self.head_size_v != self.head_size:
+        if self.head_size_v != self.head_size and self.key_cache.is_contiguous() and self.value_cache.is_contiguous():
             _asymmetric_reshape_and_cache_triton(
                 key, value, self.key_cache, self.value_cache, slot_mapping
             )
@@ -1484,7 +1496,11 @@ class AscendAttentionBackendImpl(AttentionImpl):
             # quick fix to make sure slots is int32 for cross attention case.
             # see: https://github.com/vllm-project/vllm/blob/ce88756b967c2c5006746a424c15dd59a284ed8c/vllm/model_executor/layers/attention/cross_attention.py#L117
             slots_to_cache = slots[: attn_metadata.num_actual_tokens] if not encoder_decoder else slots.to(torch.int32)
-            if self.head_size_v != self.head_size:
+            if (
+                self.head_size_v != self.head_size
+                and self.key_cache.is_contiguous()
+                and self.value_cache.is_contiguous()
+            ):
                 _asymmetric_reshape_and_cache_triton(
                     key_to_cache, value_to_cache, self.key_cache, self.value_cache, slots_to_cache
                 )

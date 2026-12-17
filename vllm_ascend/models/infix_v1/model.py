@@ -73,6 +73,7 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.models.infix_v1.ring_swa import to_ring_swa_spec
 from vllm_ascend.models.infix_v1.ops import (
     InfixV1AdaptiveMXFP8Linear,
     InfixV1MXFP8Linear,
@@ -513,7 +514,8 @@ class InfixV1Attention(nn.Module):
             def _aligned_swa_kv_cache_spec(vllm_config: Any, _orig=_orig_get_kv_cache_spec) -> Any:
                 spec = _orig(vllm_config)
                 if spec is not None:
-                    return replace(spec, block_size=spec.block_size * 2)
+                    spec = replace(spec, block_size=spec.block_size * 2)
+                    return to_ring_swa_spec(spec, vllm_config)
                 return spec
 
             self.attn.get_kv_cache_spec = _aligned_swa_kv_cache_spec  # type: ignore[method-assign]
