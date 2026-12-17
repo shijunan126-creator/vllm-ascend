@@ -534,12 +534,22 @@ class FIAParamProvider:
 class FIAV2ParamProvider:
     layer_name: str | None
     sliding_window: int | None = None
+    is_ring_swa: bool = False
 
     def resolve(self, attn_metadata) -> dict[str, Any]:
         metadata = attn_metadata[self.layer_name]
+        seq_lens_list = metadata.seq_lens_list
+        if self.is_ring_swa and getattr(metadata, "max_query_len", 0) == 1:
+            win = int(self.sliding_window)
+            return {
+                "actual_seq_qlen": metadata.actual_seq_lengths_q,
+                "actual_seq_kvlen": [s if s <= win else win for s in seq_lens_list],
+                "atten_mask": None,
+                "sparse_mode": 0,
+            }
         params = {
             "actual_seq_qlen": metadata.actual_seq_lengths_q,
-            "actual_seq_kvlen": metadata.seq_lens_list,
+            "actual_seq_kvlen": seq_lens_list,
         }
         # A genuine single-token decode batch has one query token per request
         # and attends to its whole cached prefix, so causal masking is
@@ -552,6 +562,9 @@ class FIAV2ParamProvider:
             else:
                 params["atten_mask"] = metadata.attn_mask
                 params["sparse_mode"] = 3
+        elif self.is_ring_swa:
+            params["atten_mask"] = metadata.attn_mask
+            params["sparse_mode"] = 4
         return params
 
 
@@ -745,6 +758,14 @@ class AscendAttentionBackendImpl(AttentionImpl):
         # attn_metadata during graph replay. Record the captured layer name only
         # for that path.
         self._layer_name: str | None = None
+        from vllm_ascend.models.infix_v1.ring_swa import is_infix_ring_swa_enabled
+
+        text_config = getattr(getattr(self.vllm_config, "model_config", None), "hf_text_config", None)
+        self._is_ring_swa = (
+            self.sliding_window is not None
+            and getattr(text_config, "model_type", None) == "infix_v1"
+            and is_infix_ring_swa_enabled()
+        )
 
     def _graph_metadata_layer_name(self, layer: AttentionLayer | None = None) -> str | None:
         layer_name = layer.layer_name if layer is not None else self._layer_name
@@ -944,13 +965,21 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
         use_max_workspace = self._use_max_workspace_for_fia_graph
         pre_tokens = (self.sliding_window - 1) if self.sliding_window is not None else SWA_INT_MAX
+        is_ring_decode = self._is_ring_swa and getattr(attn_metadata, "max_query_len", 0) == 1
+        if is_ring_decode:
+            actual_seq_lengths_kv = actual_seq_lengths_kv.clamp(max=int(self.sliding_window))
+            fia_atten_mask = None
+            fia_sparse_mode = 0
+        else:
+            fia_atten_mask = attn_metadata.attn_mask
+            fia_sparse_mode = 4 if self.sliding_window is not None else 3
         workspace = get_capture_resource(
             _FIA_V2_WORKSPACE_KEY,
             lambda: torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(
                 query=query,
                 key=key,
                 value=value,
-                atten_mask=attn_metadata.attn_mask,
+                atten_mask=fia_atten_mask,
                 block_table=block_table,
                 input_layout="TND",
                 block_size=block_size,
@@ -959,7 +988,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 num_key_value_heads=self.num_kv_heads,
                 softmax_scale=self.scale,
                 num_query_heads=self.num_heads,
-                sparse_mode=4 if self.sliding_window is not None else 3,
+                sparse_mode=fia_sparse_mode,
                 pre_tokens=pre_tokens,
                 next_tokens=0,
                 learnable_sink=self.sinks,
@@ -972,7 +1001,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 "query": query,
                 "key": key,
                 "value": value,
-                "atten_mask": attn_metadata.attn_mask,
+                "atten_mask": fia_atten_mask,
                 "block_table": block_table,
                 "input_layout": "TND",
                 "block_size": block_size,
@@ -980,7 +1009,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 "actual_seq_kvlen": actual_seq_lengths_kv,
                 "num_key_value_heads": self.num_kv_heads,
                 "num_query_heads": self.num_heads,
-                "sparse_mode": 4 if self.sliding_window is not None else 3,
+                "sparse_mode": fia_sparse_mode,
                 "pre_tokens": pre_tokens,
                 "next_tokens": 0,
                 "softmax_scale": self.scale,
@@ -988,7 +1017,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 "workspace": workspace,
                 "out": [fia_out, softmax_lse],
             },
-            FIAV2ParamProvider(self._layer_name, self.sliding_window),
+            FIAV2ParamProvider(self._layer_name, self.sliding_window, self._is_ring_swa),
         )
         if need_v_copy:
             output_view[:, :, : self.head_size_v].copy_(fia_out)
@@ -1165,7 +1194,17 @@ class AscendAttentionBackendImpl(AttentionImpl):
             actual_seq_qlen = attn_metadata.actual_seq_lengths_q
             if attn_metadata.attn_state == AscendAttentionState.DecodeOnly:
                 actual_seq_qlen = torch.tensor([1] * len(attn_metadata.seq_lens_list), dtype=torch.int32).cumsum(dim=0)
-            if self.sliding_window is not None:
+            eager_atten_mask = attn_metadata.attn_mask
+            if (
+                self._is_ring_swa
+                and attn_metadata.attn_state == AscendAttentionState.DecodeOnly
+                and getattr(attn_metadata, "max_query_len", 0) == 1
+            ):
+                win = int(self.sliding_window)
+                sparse_mode = 0
+                eager_atten_mask = None
+                actual_seq_lengths_kv = [s if s <= win else win for s in actual_seq_lengths_kv]
+            elif self.sliding_window is not None:
                 sparse_mode = 4
             else:
                 sparse_mode = 3
@@ -1185,7 +1224,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 input_layout="TND",
                 pre_tokens=(self.sliding_window - 1) if self.sliding_window is not None else SWA_INT_MAX,
                 next_tokens=0,
-                atten_mask=attn_metadata.attn_mask,
+                atten_mask=eager_atten_mask,
                 sparse_mode=sparse_mode,
                 softmax_scale=self.scale,
                 block_table=block_table,
@@ -1496,6 +1535,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
             # quick fix to make sure slots is int32 for cross attention case.
             # see: https://github.com/vllm-project/vllm/blob/ce88756b967c2c5006746a424c15dd59a284ed8c/vllm/model_executor/layers/attention/cross_attention.py#L117
             slots_to_cache = slots[: attn_metadata.num_actual_tokens] if not encoder_decoder else slots.to(torch.int32)
+            if self.head_size_v != self.head_size and value_to_cache.shape[-1] != self.head_size_v:
+                value_to_cache = value_to_cache[..., : self.head_size_v]
             if (
                 self.head_size_v != self.head_size
                 and self.key_cache.is_contiguous()
@@ -1600,6 +1641,84 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
             return output
 
+    def _forward_ring_swa_chunked(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: tuple[torch.Tensor],
+        attn_metadata: AscendMetadata,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.key_cache is None or self.value_cache is None:
+            self._bind_kv_caches(kv_cache)
+        actual_seq_qlen = [int(x) for x in attn_metadata.actual_seq_lengths_q]
+        seq_lens_list = [int(x) for x in attn_metadata.seq_lens_list]
+        num_tokens = int(actual_seq_qlen[-1]) if actual_seq_qlen else 0
+        if num_tokens <= 0:
+            return output
+        win = int(self.sliding_window)
+        blk_size = self._get_kv_cache_block_size(self.key_cache)
+        block_table = attn_metadata.block_tables
+        k_parts: list[torch.Tensor] = []
+        v_parts: list[torch.Tensor] = []
+        kv_cu: list[int] = []
+        acc_kv = 0
+        q_start = 0
+        for r, q_end in enumerate(actual_seq_qlen):
+            q_len = q_end - q_start
+            if q_len <= 0:
+                kv_cu.append(acc_kv)
+                q_start = q_end
+                continue
+            seq_len = seq_lens_list[r]
+            prefix_len = max(0, seq_len - q_len)
+            prev_len = min(prefix_len, win - 1)
+            if prev_len > 0:
+                cur = prefix_len - prev_len
+                while cur < prefix_len:
+                    blk_logical = cur // blk_size
+                    in_blk = cur - blk_logical * blk_size
+                    step = min(prefix_len - cur, blk_size - in_blk)
+                    phys_blk = int(block_table[r, blk_logical % 2].item())
+                    k_parts.append(self.key_cache[phys_blk, in_blk : in_blk + step])
+                    v_parts.append(self.value_cache[phys_blk, in_blk : in_blk + step])
+                    cur += step
+            k_parts.append(key[q_start:q_end])
+            v_parts.append(value[q_start:q_end])
+            acc_kv += prev_len + q_len
+            kv_cu.append(acc_kv)
+            q_start = q_end
+        k_in = torch.cat(k_parts, dim=0).contiguous() if len(k_parts) > 1 else k_parts[0].contiguous()
+        v_in = torch.cat(v_parts, dim=0).contiguous() if len(v_parts) > 1 else v_parts[0].contiguous()
+        if self.head_size_v != self.head_size and v_in.shape[-1] != self.head_size_v:
+            v_in = v_in[..., : self.head_size_v].contiguous()
+        attn_output, _ = torch_npu.npu_fused_infer_attention_score_v2(
+            query[:num_tokens],
+            k_in,
+            v_in,
+            num_query_heads=self.num_heads,
+            num_key_value_heads=self.num_kv_heads,
+            input_layout="TND",
+            pre_tokens=win - 1,
+            next_tokens=0,
+            atten_mask=attn_metadata.attn_mask,
+            sparse_mode=4,
+            softmax_scale=self.scale,
+            block_table=None,
+            block_size=blk_size,
+            actual_seq_qlen=actual_seq_qlen,
+            actual_seq_kvlen=kv_cu,
+            learnable_sink=self.sinks,
+        )
+        if output.shape[-1] != self.head_size_v:
+            output[:num_tokens, :, : self.head_size_v].copy_(
+                attn_output.view(num_tokens, self.num_heads, self.head_size_v)
+            )
+        else:
+            output[:num_tokens].copy_(attn_output.view(num_tokens, self.num_heads, self.head_size_v))
+        return output
+
     def forward(
         self,
         layer: AttentionLayer,
@@ -1647,6 +1766,24 @@ class AscendAttentionBackendImpl(AttentionImpl):
             ):
                 self._bind_kv_caches(kv_cache)
 
+        ring_swa_deferred_cache = (
+            self._is_ring_swa
+            and not _EXTRA_CTX.capturing
+            and not attn_metadata.uses_pcp_sharded_layout
+            and key is not None
+            and value is not None
+            and attn_metadata.attn_state != AscendAttentionState.PrefillNoCache
+            and not (
+                attn_metadata.attn_state == AscendAttentionState.DecodeOnly
+                and getattr(attn_metadata, "max_query_len", 0) == 1
+            )
+        )
+        if ring_swa_deferred_cache:
+            attn_output = self._forward_ring_swa_chunked(query, key, value, kv_cache, attn_metadata, output)
+            self.reshape_and_cache(query, key, value, kv_cache, attn_metadata, output)
+            output[:num_tokens] = attn_output[:num_tokens]
+            return output
+
         output_padded = None
         if key is not None and value is not None:
             output_padded = output
@@ -1685,6 +1822,84 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
     (vllm_ascend/quantization/methods/kv_c8.py)
     so that C8 attention layers automatically use this forward path.
     """
+
+    def _forward_ring_swa_chunked(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: tuple[torch.Tensor],
+        attn_metadata: AscendMetadata,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.key_cache is None or self.value_cache is None:
+            self._bind_kv_caches(kv_cache)
+        actual_seq_qlen = [int(x) for x in attn_metadata.actual_seq_lengths_q]
+        seq_lens_list = [int(x) for x in attn_metadata.seq_lens_list]
+        num_tokens = int(actual_seq_qlen[-1]) if actual_seq_qlen else 0
+        if num_tokens <= 0:
+            return output
+        win = int(self.sliding_window)
+        blk_size = self._get_kv_cache_block_size(self.key_cache)
+        block_table = attn_metadata.block_tables
+        k_parts: list[torch.Tensor] = []
+        v_parts: list[torch.Tensor] = []
+        kv_cu: list[int] = []
+        acc_kv = 0
+        q_start = 0
+        for r, q_end in enumerate(actual_seq_qlen):
+            q_len = q_end - q_start
+            if q_len <= 0:
+                kv_cu.append(acc_kv)
+                q_start = q_end
+                continue
+            seq_len = seq_lens_list[r]
+            prefix_len = max(0, seq_len - q_len)
+            prev_len = min(prefix_len, win - 1)
+            if prev_len > 0:
+                cur = prefix_len - prev_len
+                while cur < prefix_len:
+                    blk_logical = cur // blk_size
+                    in_blk = cur - blk_logical * blk_size
+                    step = min(prefix_len - cur, blk_size - in_blk)
+                    phys_blk = int(block_table[r, blk_logical % 2].item())
+                    k_parts.append(self.key_cache[phys_blk, in_blk : in_blk + step])
+                    v_parts.append(self.value_cache[phys_blk, in_blk : in_blk + step])
+                    cur += step
+            k_parts.append(key[q_start:q_end])
+            v_parts.append(value[q_start:q_end])
+            acc_kv += prev_len + q_len
+            kv_cu.append(acc_kv)
+            q_start = q_end
+        k_in = torch.cat(k_parts, dim=0).contiguous() if len(k_parts) > 1 else k_parts[0].contiguous()
+        v_in = torch.cat(v_parts, dim=0).contiguous() if len(v_parts) > 1 else v_parts[0].contiguous()
+        if self.head_size_v != self.head_size and v_in.shape[-1] != self.head_size_v:
+            v_in = v_in[..., : self.head_size_v].contiguous()
+        attn_output, _ = torch_npu.npu_fused_infer_attention_score_v2(
+            query[:num_tokens],
+            k_in,
+            v_in,
+            num_query_heads=self.num_heads,
+            num_key_value_heads=self.num_kv_heads,
+            input_layout="TND",
+            pre_tokens=win - 1,
+            next_tokens=0,
+            atten_mask=attn_metadata.attn_mask,
+            sparse_mode=4,
+            softmax_scale=self.scale,
+            block_table=None,
+            block_size=blk_size,
+            actual_seq_qlen=actual_seq_qlen,
+            actual_seq_kvlen=kv_cu,
+            learnable_sink=self.sinks,
+        )
+        if output.shape[-1] != self.head_size_v:
+            output[:num_tokens, :, : self.head_size_v].copy_(
+                attn_output.view(num_tokens, self.num_heads, self.head_size_v)
+            )
+        else:
+            output[:num_tokens].copy_(attn_output.view(num_tokens, self.num_heads, self.head_size_v))
+        return output
 
     def forward(
         self,

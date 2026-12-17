@@ -198,3 +198,19 @@ Single-card, no-HCCL follow-up on the 5-layer real-weight slice (`torch_npu 2.10
 4. **Training-Side Operators**: resolve `npu_fusion_attention(..., sink=...)` `cos=0.983` parity gap and validate 5-layer real-weight forward+backward+AdamW training.
 5. **Single-card b=256 target**: the opt-in shared pool reaches `b=256, L=8192` in the 42L synthetic manager and the 5L real run, with the 42L target table in §6.1.1; the default `2/7` path still cannot. Enabling it by default needs the true ring/prefill scratch and a real 42L validation.
 6. **P1 MXFP8 KV**: the QFA sink capability gate is Go (FP32 sinks), but Full-only MXFP8 KV still needs a calibrated per-channel V scale, mixed Full-MXFP8/SWA-BF16 cache-group integration, and the net-performance/5L-accuracy measurements.
+
+
+### Phase 3 Update — V2 ModelRunner True 2-Block SWA Ring + Page-Local Shared KV
+
+- **V2 Adaptation (`VLLM_USE_V2_MODEL_RUNNER=1`)**:
+  - `vllm_ascend/models/infix_v1/ring_swa.py`: `InfiXRingSWASpec` (`max_num_blocks_per_req() -> 2`) and `InfiXRingSWAManager` enforce a fixed 2-block ring (`<= 2` physical blocks per request across both prefill and decode) when `INFIX_ENABLE_SHARED_KV=1` + `INFIX_ENABLE_RING_SWA=1`.
+  - `vllm_ascend/ops/triton/block_table/compute_slot_mappings.py` & `worker/v2/block_table.py` & `worker/v2/model_runner.py`: Triton `HAS_RING` wraps `block_indices` modulo `ring_blocks=2` (`x - (x // m) * m`) and masks prefill slots `pos <= last_pos - 512` to `PAD_ID = -1`.
+  - `vllm_ascend/attention/attention_v1.py`: `FIAV2ParamProvider` + `full_graph_fia_v2` + eager `DecodeOnly` execute SWA single-token decode masklessly (`atten_mask=None, sparse_mode=0, actual_seq_kvlen=min(seq_len, 512)`); `_forward_ring_swa_chunked` defers cache writes on ChunkedPrefill/PrefillCacheHit until after reading `[P - prev_len, P)`.
+  - Page-local `[K_b | V_b]` shared pool (`worker/v2/attn_utils.py`): eliminates Full (1:1 K:V) vs SWA (3:2 K:V) cross-plane overlap (`stride[0] = 655360` elems for both Full and SWA).
+
+- **Verified 950PR V2 Gates (`vllm 0.30.0`, 5L BF16, `VLLM_ENABLE_V1_MULTIPROCESSING=0`, `FULL_DECODE_ONLY`)**:
+  - **Capacity**: 5L real V2 KV budget expands `24.06 GiB / 984,338 tok (240.32x @ 4K)` -> `60.15 GiB / 9,173,178 tok (2239.55x @ 4K)`; `b=256, L=8192` runs end-to-end (`elapsed=20.82s, 100,747.2 tok/s`). 42L sim (`num_blocks=5461`): `b=256, L=8192` simultaneous prefill admits `256/256` (`4864/5460` blocks); sweep `L=512..65536 -> max_b = 780, 682, 546, 420, 287, 170, 94, 50`.
+  - **Parity / Determinism**: `B=8, L=256` 3-trial internal determinism `True`, `BASE == RING` bit-exact (`0/128` token diff). Layer 1..3 FP32 golden SWA checks pass (`cos >= 0.99999917`, `max_abs <= 1.25e-4` across single, `B=7` mixed, and `btok=512` chunked prefill).
+  - **Decode TPOT (`cudagraph_capture_sizes=[1, 8, 64]`, median of 3)**:
+    - Standalone `FIA_v2.out` page-local vs contiguous (`5 GiB`): `120.0 -> 99.7 us` (`scatter_pa`: `22.1 -> 5.5 us`); SWA `sparse_mode=0` vs `4`: `B=8: 34.0 -> 26.1 us/layer`, `B=64: 200.0 -> 99.8 us/layer` (2.00x).
+    - 5L V2 `B=1, L=1024`: `2.0901 -> 2.0763 ms` (`-0.66%`); `B=8, L=256`: `4.0491 -> 4.0254 ms` (`-0.59%`); `B=64, L=256`: `7.2434 -> 7.1196 ms` (`-1.71%`); `B=64, L=512`: `8.2865 -> 8.1030 ms` (`-2.21%`); `B=64, L=2048`: `9.2639 -> 9.1239 ms` (`-1.51%`).

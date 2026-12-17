@@ -573,6 +573,21 @@ class NPUModelRunner(GPUModelRunner):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
         with graph_manager_wrapper(self):
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
+            from vllm_ascend.models.infix_v1.ring_swa import InfiXRingSWASpec
+
+            ring_num_blocks: list[int] = []
+            ring_window_sizes: list[int] = []
+            for group in self.kv_cache_config.kv_cache_groups:
+                spec = group.kv_cache_spec
+                layer_spec = next(iter(spec.kv_cache_specs.values())) if hasattr(spec, "kv_cache_specs") else spec
+                if isinstance(layer_spec, InfiXRingSWASpec):
+                    ring_num_blocks.append(2)
+                    ring_window_sizes.append(int(layer_spec.sliding_window))
+                else:
+                    ring_num_blocks.append(0)
+                    ring_window_sizes.append(0)
+            if any(n > 0 for n in ring_num_blocks) and hasattr(self.block_tables, "configure_ring_groups"):
+                self.block_tables.configure_ring_groups(ring_num_blocks, ring_window_sizes)
             # PCP owns the local-row capacity; FIA may append one padding
             # request for either target or draft metadata.
             max_metadata_reqs = (

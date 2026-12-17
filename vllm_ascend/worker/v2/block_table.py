@@ -79,6 +79,19 @@ class AscendBlockTables(BlockTables):
             dtype=torch.int32,
             device=self.device,
         )
+        self._has_ring_groups = False
+        self.ring_num_blocks: torch.Tensor | None = None
+        self.ring_window_sizes: torch.Tensor | None = None
+
+    def configure_ring_groups(self, ring_num_blocks: list[int], ring_window_sizes: list[int]) -> None:
+        if any(n > 0 for n in ring_num_blocks):
+            self._has_ring_groups = True
+            self.ring_num_blocks = torch.tensor(ring_num_blocks, dtype=torch.int32, device=self.device)
+            self.ring_window_sizes = torch.tensor(ring_window_sizes, dtype=torch.int32, device=self.device)
+        else:
+            self._has_ring_groups = False
+            self.ring_num_blocks = None
+            self.ring_window_sizes = None
 
     def append_block_ids(
         self,
@@ -123,5 +136,8 @@ class AscendBlockTables(BlockTables):
             slot_mapping_enabled=slot_mapping_enabled,
             HAS_SLOT_MAPPING_ENABLED=True,
             dcp_sharded=self.dcp_sharded,
+            ring_num_blocks=self.ring_num_blocks,
+            ring_window_sizes=self.ring_window_sizes,
+            HAS_RING=self._has_ring_groups,
         )
         return slot_mappings[:, :num_tokens_padded]

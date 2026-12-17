@@ -30,6 +30,9 @@ def _compute_slot_mappings_kernel(
     dcp_sharded,
     slot_mapping_enabled=None,
     HAS_SLOT_MAPPING_ENABLED: tl.constexpr = False,
+    ring_num_blocks=None,
+    ring_window_sizes=None,
+    HAS_RING: tl.constexpr = False,
 ):
     group_id = tl.program_id(0)
     batch_idx = tl.program_id(1)
@@ -65,6 +68,14 @@ def _compute_slot_mappings_kernel(
     end_idx = tl.load(query_start_loc + batch_idx + 1)
 
     group_dcp_sharded = tl.load(dcp_sharded + group_id).to(tl.int1)
+    ring_blocks = tl.load(ring_num_blocks + group_id) if HAS_RING else 0
+    ring_window = tl.load(ring_window_sizes + group_id) if HAS_RING else 0
+    has_tokens = end_idx > start_idx
+    last_pos = (
+        tl.load(pos + tl.maximum(end_idx - 1, start_idx), mask=has_tokens, other=0).to(tl.int32)
+        if HAS_RING
+        else 0
+    )
 
     lane_offsets = tl.arange(0, TRITON_BLOCK_SIZE)
     block_table_offsets = tl.arange(0, BLOCK_TABLE_WINDOW_SIZE)
@@ -93,6 +104,10 @@ def _compute_slot_mappings_kernel(
         # Replace the remainder with multiply/subtract to avoid scalar fallback
         # on Ascend.
         block_offsets = local_positions - kv_block_size * block_indices
+        if HAS_RING:
+            safe_ring = tl.maximum(ring_blocks, 1)
+            wrapped_block_indices = block_indices - (block_indices // safe_ring) * safe_ring
+            block_indices = tl.where(ring_blocks > 0, wrapped_block_indices, block_indices)
 
         # Stage only the contiguous portion of this request row used by the
         # current token tile. The window bound is selected at launch from the
@@ -113,5 +128,8 @@ def _compute_slot_mappings_kernel(
         if CP_SIZE != 1:
             slot_ids = tl.where(is_local, slot_ids, PAD_ID)
         slot_ids = tl.where(is_real_req, slot_ids, PAD_ID)
+        if HAS_RING:
+            in_ring_tail = positions > (last_pos - ring_window)
+            slot_ids = tl.where((ring_window <= 0) | in_ring_tail, slot_ids, PAD_ID)
 
         tl.store(slot_mapping_ptr + offset, slot_ids, mask=valid)
