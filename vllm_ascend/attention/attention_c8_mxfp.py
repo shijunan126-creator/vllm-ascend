@@ -596,6 +596,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                 seqused_kv=seqused_kv,
                 max_seqlen_q=max_seqlen_q,
                 max_seqlen_kv=-1,
+                head_dim_v=self.head_size_v,
                 mask_mode=mask_mode,
                 win_left=-1,
                 win_right=-1,
@@ -647,6 +648,17 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         )
         return n2tgd, QFA_LAYOUT_N2TGD
 
+    def _qfa_sinks_fp32(self, device: torch.device) -> torch.Tensor | None:
+        """Cache learnable attention sinks as contiguous FP32 for QFA."""
+        sinks = getattr(self, "sinks", None)
+        if sinks is None:
+            return None
+        cached = getattr(self, "_cached_sinks_fp32", None)
+        if cached is None or cached.device != device:
+            cached = sinks.to(device=device, dtype=torch.float32).contiguous()
+            self._cached_sinks_fp32 = cached
+        return cached
+
     def _run_qfa(
         self,
         quant_query: torch.Tensor,
@@ -693,7 +705,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             cu_seqlens_kv=None,
             seqused_q=None,
             seqused_kv=seqused_kv,
-            sinks=None,
+            sinks=self._qfa_sinks_fp32(quant_query.device),
             # The doc forbids attn_mask under NO_MASK and requires it under
             # CAUSAL, so the two travel together.
             attn_mask=(None if mask_mode == QFA_MASK_MODE_NO_MASK else self._qfa_int8_mask(attn_metadata)),
@@ -908,7 +920,15 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             value = value.view(original_value_shape[0], -1)
             value_mxfp8 = torch_npu.npu_quantize(
                 value[: attn_metadata.num_actual_tokens],
-                layer.v_cache_scale_float_reciprocal,
+                getattr(
+                    layer,
+                    "v_cache_scale_float_reciprocal",
+                    torch.ones(
+                        (self.num_kv_heads * self.head_size_v,),
+                        dtype=value.dtype,
+                        device=value.device,
+                    ),
+                ),
                 None,
                 torch.float8_e4m3fn,
                 -1,

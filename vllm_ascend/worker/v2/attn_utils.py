@@ -949,7 +949,32 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
     if not (layout.is_layer_compact and layout.is_block_compact):
         return False
-    return len({spec.page_size_bytes for spec in specs}) == 1 and all(
+    if len({spec.page_size_bytes for spec in specs}) != 1:
+        return False
+    from vllm_ascend.models.infix_v1.ring_swa import is_infix_full_mxfp8_kv_enabled
+
+    if model_type == "infix_v1" and is_infix_full_mxfp8_kv_enabled():
+        return all(
+            (
+                (
+                    isinstance(spec, FullAttentionSpec)
+                    and spec.dtype == torch.float8_e4m3fn
+                    and spec.state_content_bytes is not None
+                    and spec.page_size_bytes >= spec.real_page_size_bytes
+                )
+                or (
+                    isinstance(spec, SlidingWindowSpec)
+                    and spec.dtype in (torch.float16, torch.bfloat16)
+                    and spec.page_size_bytes == spec.real_page_size_bytes
+                    and spec.state_content_bytes is None
+                )
+            )
+            and spec.kv_quant_mode == KVQuantMode.NONE
+            and spec.tokens_per_state == 1
+            and spec.num_head_slots is None
+            for spec in specs
+        )
+    return all(
         spec.dtype in (torch.float16, torch.bfloat16)
         and spec.kv_quant_mode == KVQuantMode.NONE
         and spec.page_size_bytes == spec.real_page_size_bytes
@@ -1349,7 +1374,7 @@ def _allocate_kv_cache(
                 if type(layer_spec) is not FullAttentionSpec:
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
-                if is_c8_mxfp_kv_quant(vllm_config):
+                if is_c8_mxfp_kv_quant(vllm_config) or layer_spec.dtype == torch.float8_e4m3fn:
                     # One packet-backed allocation holds K, V and both scales.
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
@@ -1712,7 +1737,7 @@ def _reshape_kv_cache_v2(
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
 
-            if infix_shared_pool and isinstance(kv_cache_spec, AttentionSpec):
+            if infix_shared_pool and isinstance(kv_cache_spec, AttentionSpec) and kv_cache_spec.dtype != torch.float8_e4m3fn:
                 raw_cache = kv_cache_raw_tensors[layer_name]
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError(
@@ -1743,7 +1768,14 @@ def _reshape_kv_cache_v2(
                 )
                 continue
 
-            if type(kv_cache_spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
+            from vllm_ascend.models.infix_v1.ring_swa import is_infix_full_mxfp8_kv_enabled
+
+            if (
+                qwen4_cache_layout is None
+                and type(kv_cache_spec) is FullAttentionSpec
+                and kv_cache_spec.dtype == torch.float8_e4m3fn
+                and (is_c8_mxfp_kv_quant(vllm_config) or is_infix_full_mxfp8_kv_enabled())
+            ):
                 raw_cache = kv_cache_raw_tensors[layer_name]
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError("C8_MXFP requires one combined raw allocation per layer.")

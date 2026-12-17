@@ -1151,6 +1151,39 @@ class AscendAttentionBackendImpl(AttentionImpl):
             actual_seq_lengths_kv = attn_metadata.seq_lens_list
         return key, value, block_size, block_table, actual_seq_lengths_kv
 
+    @staticmethod
+    def _pad_short_asymmetric_tnd(
+        query: torch.Tensor,
+        k_in: torch.Tensor,
+        v_in: torch.Tensor,
+        actual_seq_qlen: Any,
+        actual_seq_kvlen: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Any, Any, int]:
+        """Pad TND inputs to >= 8 rows for CANN FIA_v2 asymmetric SWA alignment bug."""
+        q_t = int(query.shape[0])
+        if q_t >= 8 or q_t <= 0:
+            return query, k_in, v_in, actual_seq_qlen, actual_seq_kvlen, q_t
+        import torch.nn.functional as F
+
+        pad = 8 - q_t
+        kv_t = int(k_in.shape[0])
+        q_pad = F.pad(query, (0, 0, 0, 0, 0, pad))
+        k_pad = F.pad(k_in, (0, 0, 0, 0, 0, pad))
+        v_pad = F.pad(v_in, (0, 0, 0, 0, 0, pad))
+        q_list = (
+            actual_seq_qlen.tolist()
+            if isinstance(actual_seq_qlen, torch.Tensor)
+            else [int(x) for x in actual_seq_qlen]
+        )
+        kv_list = (
+            actual_seq_kvlen.tolist()
+            if isinstance(actual_seq_kvlen, torch.Tensor)
+            else [int(x) for x in actual_seq_kvlen]
+        )
+        q_list.append((q_list[-1] if q_list else q_t) + pad)
+        kv_list.append((kv_list[-1] if kv_list else kv_t) + pad)
+        return q_pad, k_pad, v_pad, q_list, kv_list, q_t
+
     def forward_fused_infer_attention(
         self,
         query: torch.Tensor,
@@ -1215,6 +1248,10 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 v_in = value.contiguous()
             else:
                 v_in = value
+            if block_table is None and self.head_size_v != self.head_size and int(query.shape[0]) < 8:
+                query, k_in, v_in, actual_seq_qlen, actual_seq_lengths_kv, _ = self._pad_short_asymmetric_tnd(
+                    query, k_in, v_in, actual_seq_qlen, actual_seq_lengths_kv
+                )
             attn_output, _ = torch_npu.npu_fused_infer_attention_score_v2(
                 query,
                 k_in,
@@ -1233,6 +1270,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 actual_seq_kvlen=actual_seq_lengths_kv,
                 learnable_sink=self.sinks,
             )
+            if attn_output.shape[0] != num_tokens:
+                attn_output = attn_output[:num_tokens]
             if self.head_size_v != self.head_size and output.shape[-1] != self.head_size_v:
                 output[:num_tokens, :, : self.head_size_v].copy_(
                     attn_output.view(num_tokens, self.num_heads, self.head_size_v)
@@ -1659,42 +1698,71 @@ class AscendAttentionBackendImpl(AttentionImpl):
             return output
         win = int(self.sliding_window)
         blk_size = self._get_kv_cache_block_size(self.key_cache)
-        block_table = attn_metadata.block_tables
-        k_parts: list[torch.Tensor] = []
-        v_parts: list[torch.Tensor] = []
+        req_ranges: list[tuple[int, int, int, int]] = []
         kv_cu: list[int] = []
-        acc_kv = 0
+        total_kv = 0
+        has_prefix = False
         q_start = 0
         for r, q_end in enumerate(actual_seq_qlen):
             q_len = q_end - q_start
             if q_len <= 0:
-                kv_cu.append(acc_kv)
+                req_ranges.append((q_start, q_end, 0, 0))
+                kv_cu.append(total_kv)
                 q_start = q_end
                 continue
             seq_len = seq_lens_list[r]
             prefix_len = max(0, seq_len - q_len)
             prev_len = min(prefix_len, win - 1)
             if prev_len > 0:
-                cur = prefix_len - prev_len
-                while cur < prefix_len:
-                    blk_logical = cur // blk_size
-                    in_blk = cur - blk_logical * blk_size
-                    step = min(prefix_len - cur, blk_size - in_blk)
-                    phys_blk = int(block_table[r, blk_logical % 2].item())
-                    k_parts.append(self.key_cache[phys_blk, in_blk : in_blk + step])
-                    v_parts.append(self.value_cache[phys_blk, in_blk : in_blk + step])
-                    cur += step
-            k_parts.append(key[q_start:q_end])
-            v_parts.append(value[q_start:q_end])
-            acc_kv += prev_len + q_len
-            kv_cu.append(acc_kv)
+                has_prefix = True
+            req_ranges.append((q_start, q_end, prefix_len, prev_len))
+            total_kv += prev_len + q_len
+            kv_cu.append(total_kv)
             q_start = q_end
-        k_in = torch.cat(k_parts, dim=0).contiguous() if len(k_parts) > 1 else k_parts[0].contiguous()
-        v_in = torch.cat(v_parts, dim=0).contiguous() if len(v_parts) > 1 else v_parts[0].contiguous()
-        if self.head_size_v != self.head_size and v_in.shape[-1] != self.head_size_v:
-            v_in = v_in[..., : self.head_size_v].contiguous()
+        hv = int(self.head_size_v) if self.head_size_v != self.head_size else int(value.shape[-1])
+        if not has_prefix:
+            k_in = key[:num_tokens].contiguous()
+            v_raw = value[:num_tokens]
+            if v_raw.shape[-1] != hv:
+                v_raw = v_raw[..., :hv]
+            v_in = v_raw.contiguous()
+        else:
+            bt_cpu = attn_metadata.block_tables[: len(actual_seq_qlen), :2].cpu().tolist()
+            nkv, hk = int(key.shape[1]), int(key.shape[2])
+            k_in = torch.empty((total_kv, nkv, hk), dtype=key.dtype, device=key.device)
+            v_in = torch.empty((total_kv, nkv, hv), dtype=value.dtype, device=value.device)
+            dst = 0
+            for r, (q_s, q_e, prefix_len, prev_len) in enumerate(req_ranges):
+                if prev_len > 0:
+                    cur = prefix_len - prev_len
+                    while cur < prefix_len:
+                        blk_logical = cur // blk_size
+                        in_blk = cur - blk_logical * blk_size
+                        step = min(prefix_len - cur, blk_size - in_blk)
+                        phys_blk = bt_cpu[r][blk_logical & 1]
+                        k_in[dst : dst + step].copy_(self.key_cache[phys_blk, in_blk : in_blk + step])
+                        v_src = self.value_cache[phys_blk, in_blk : in_blk + step]
+                        if v_src.shape[-1] != hv:
+                            v_src = v_src[..., :hv]
+                        v_in[dst : dst + step].copy_(v_src)
+                        dst += step
+                        cur += step
+                q_len = q_e - q_s
+                if q_len > 0:
+                    k_in[dst : dst + q_len].copy_(key[q_s:q_e])
+                    v_cur = value[q_s:q_e]
+                    if v_cur.shape[-1] != hv:
+                        v_cur = v_cur[..., :hv]
+                    v_in[dst : dst + q_len].copy_(v_cur)
+                    dst += q_len
+        q_ring = query[:num_tokens]
+        qlen_ring, kvlen_ring = actual_seq_qlen, kv_cu
+        if self.head_size_v != self.head_size and num_tokens < 8:
+            q_ring, k_in, v_in, qlen_ring, kvlen_ring, _ = self._pad_short_asymmetric_tnd(
+                q_ring, k_in, v_in, qlen_ring, kvlen_ring
+            )
         attn_output, _ = torch_npu.npu_fused_infer_attention_score_v2(
-            query[:num_tokens],
+            q_ring,
             k_in,
             v_in,
             num_query_heads=self.num_heads,
@@ -1707,10 +1775,12 @@ class AscendAttentionBackendImpl(AttentionImpl):
             softmax_scale=self.scale,
             block_table=None,
             block_size=blk_size,
-            actual_seq_qlen=actual_seq_qlen,
-            actual_seq_kvlen=kv_cu,
+            actual_seq_qlen=qlen_ring,
+            actual_seq_kvlen=kvlen_ring,
             learnable_sink=self.sinks,
         )
+        if attn_output.shape[0] != num_tokens:
+            attn_output = attn_output[:num_tokens]
         if output.shape[-1] != self.head_size_v:
             output[:num_tokens, :, : self.head_size_v].copy_(
                 attn_output.view(num_tokens, self.num_heads, self.head_size_v)
@@ -1841,42 +1911,71 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
             return output
         win = int(self.sliding_window)
         blk_size = self._get_kv_cache_block_size(self.key_cache)
-        block_table = attn_metadata.block_tables
-        k_parts: list[torch.Tensor] = []
-        v_parts: list[torch.Tensor] = []
+        req_ranges: list[tuple[int, int, int, int]] = []
         kv_cu: list[int] = []
-        acc_kv = 0
+        total_kv = 0
+        has_prefix = False
         q_start = 0
         for r, q_end in enumerate(actual_seq_qlen):
             q_len = q_end - q_start
             if q_len <= 0:
-                kv_cu.append(acc_kv)
+                req_ranges.append((q_start, q_end, 0, 0))
+                kv_cu.append(total_kv)
                 q_start = q_end
                 continue
             seq_len = seq_lens_list[r]
             prefix_len = max(0, seq_len - q_len)
             prev_len = min(prefix_len, win - 1)
             if prev_len > 0:
-                cur = prefix_len - prev_len
-                while cur < prefix_len:
-                    blk_logical = cur // blk_size
-                    in_blk = cur - blk_logical * blk_size
-                    step = min(prefix_len - cur, blk_size - in_blk)
-                    phys_blk = int(block_table[r, blk_logical % 2].item())
-                    k_parts.append(self.key_cache[phys_blk, in_blk : in_blk + step])
-                    v_parts.append(self.value_cache[phys_blk, in_blk : in_blk + step])
-                    cur += step
-            k_parts.append(key[q_start:q_end])
-            v_parts.append(value[q_start:q_end])
-            acc_kv += prev_len + q_len
-            kv_cu.append(acc_kv)
+                has_prefix = True
+            req_ranges.append((q_start, q_end, prefix_len, prev_len))
+            total_kv += prev_len + q_len
+            kv_cu.append(total_kv)
             q_start = q_end
-        k_in = torch.cat(k_parts, dim=0).contiguous() if len(k_parts) > 1 else k_parts[0].contiguous()
-        v_in = torch.cat(v_parts, dim=0).contiguous() if len(v_parts) > 1 else v_parts[0].contiguous()
-        if self.head_size_v != self.head_size and v_in.shape[-1] != self.head_size_v:
-            v_in = v_in[..., : self.head_size_v].contiguous()
+        hv = int(self.head_size_v) if self.head_size_v != self.head_size else int(value.shape[-1])
+        if not has_prefix:
+            k_in = key[:num_tokens].contiguous()
+            v_raw = value[:num_tokens]
+            if v_raw.shape[-1] != hv:
+                v_raw = v_raw[..., :hv]
+            v_in = v_raw.contiguous()
+        else:
+            bt_cpu = attn_metadata.block_tables[: len(actual_seq_qlen), :2].cpu().tolist()
+            nkv, hk = int(key.shape[1]), int(key.shape[2])
+            k_in = torch.empty((total_kv, nkv, hk), dtype=key.dtype, device=key.device)
+            v_in = torch.empty((total_kv, nkv, hv), dtype=value.dtype, device=value.device)
+            dst = 0
+            for r, (q_s, q_e, prefix_len, prev_len) in enumerate(req_ranges):
+                if prev_len > 0:
+                    cur = prefix_len - prev_len
+                    while cur < prefix_len:
+                        blk_logical = cur // blk_size
+                        in_blk = cur - blk_logical * blk_size
+                        step = min(prefix_len - cur, blk_size - in_blk)
+                        phys_blk = bt_cpu[r][blk_logical & 1]
+                        k_in[dst : dst + step].copy_(self.key_cache[phys_blk, in_blk : in_blk + step])
+                        v_src = self.value_cache[phys_blk, in_blk : in_blk + step]
+                        if v_src.shape[-1] != hv:
+                            v_src = v_src[..., :hv]
+                        v_in[dst : dst + step].copy_(v_src)
+                        dst += step
+                        cur += step
+                q_len = q_e - q_s
+                if q_len > 0:
+                    k_in[dst : dst + q_len].copy_(key[q_s:q_e])
+                    v_cur = value[q_s:q_e]
+                    if v_cur.shape[-1] != hv:
+                        v_cur = v_cur[..., :hv]
+                    v_in[dst : dst + q_len].copy_(v_cur)
+                    dst += q_len
+        q_ring = query[:num_tokens]
+        qlen_ring, kvlen_ring = actual_seq_qlen, kv_cu
+        if self.head_size_v != self.head_size and num_tokens < 8:
+            q_ring, k_in, v_in, qlen_ring, kvlen_ring, _ = self._pad_short_asymmetric_tnd(
+                q_ring, k_in, v_in, qlen_ring, kvlen_ring
+            )
         attn_output, _ = torch_npu.npu_fused_infer_attention_score_v2(
-            query[:num_tokens],
+            q_ring,
             k_in,
             v_in,
             num_query_heads=self.num_heads,
@@ -1889,10 +1988,12 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
             softmax_scale=self.scale,
             block_table=None,
             block_size=blk_size,
-            actual_seq_qlen=actual_seq_qlen,
-            actual_seq_kvlen=kv_cu,
+            actual_seq_qlen=qlen_ring,
+            actual_seq_kvlen=kvlen_ring,
             learnable_sink=self.sinks,
         )
+        if attn_output.shape[0] != num_tokens:
+            attn_output = attn_output[:num_tokens]
         if output.shape[-1] != self.head_size_v:
             output[:num_tokens, :, : self.head_size_v].copy_(
                 attn_output.view(num_tokens, self.num_heads, self.head_size_v)

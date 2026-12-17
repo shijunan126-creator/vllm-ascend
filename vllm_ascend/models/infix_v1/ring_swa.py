@@ -27,6 +27,10 @@ from vllm.v1.kv_cache_interface import SlidingWindowSpec
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
 
+def is_infix_full_mxfp8_kv_enabled() -> bool:
+    return os.environ.get("INFIX_ENABLE_FULL_MXFP8_KV", "0") == "1"
+
+
 def is_infix_ring_swa_enabled() -> bool:
     return (
         os.environ.get("INFIX_ENABLE_SHARED_KV", "0") == "1"

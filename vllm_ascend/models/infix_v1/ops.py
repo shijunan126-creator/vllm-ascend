@@ -1298,8 +1298,7 @@ def infix_v1_swiglu_fp8_quant(gu: torch.Tensor, limit: float = 0.0) -> tuple[tor
     return torch_npu.npu_dynamic_quant(act, dst_type=torch_npu.float8_e4m3fn)
 
 
-@torch.library.custom_op("infix_v1::fused_moe", mutates_args=())
-def _fused_moe_op(
+def _routed_moe_impl(
     x_2d: torch.Tensor,
     gate_weight: torch.Tensor,
     router_bias: torch.Tensor | None,
@@ -1317,6 +1316,8 @@ def _fused_moe_op(
     quant_mode: str,
     gate_weight_t: torch.Tensor | None,
     router_precision: str,
+    prequant_x: torch.Tensor | None = None,
+    prequant_x_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     hd = x_2d.shape[-1]
     num_tokens = x_2d.shape[0]
@@ -1347,14 +1348,22 @@ def _fused_moe_op(
     )
     topk_idx_i32 = topk_indices.to(torch.int32)
 
-    # Device-event verified: GMSQv2 wins at T<=64 (T=1: 107.6 vs 118.5us, T=11: 492.9 vs 516.1us)
-    use_mxfp8_gmsqv2 = quant_mode == "mxfp8" and swiglu_limit == 0.0 and num_tokens <= 64
+    # Real Layer 1 MoE sweep: GMSQv2 wins at decode (T<=64) and T=512..1024;
+    # GMM1+swiglu_mx_quant wins at T>=2048 under real router skew.
+    use_mxfp8_gmsqv2 = (
+        quant_mode == "mxfp8"
+        and swiglu_limit == 0.0
+        and (num_tokens <= 64 or 512 <= num_tokens <= 1024)
+    )
     gl_type = 0 if use_mxfp8_gmsqv2 else 1
 
     # Adaptive Pre-Routing MXFP8 Quant (T>=128): 13x less quant + 2x less routing HBM (1.61x faster, bit-exact)
     use_preroute_mx = quant_mode in ("mxfp8", "w4a8_mxfp4") and num_tokens >= 128 and _HAS_TRITON and hd % 64 == 0
     if use_preroute_mx:
-        xq_in, xs_in = torch_npu.npu_dynamic_mx_quant(x_2d, dst_type=torch_npu.float8_e4m3fn)
+        if prequant_x is not None and prequant_x_scale is not None:
+            xq_in, xs_in = prequant_x, prequant_x_scale
+        else:
+            xq_in, xs_in = torch_npu.npu_dynamic_mx_quant(x_2d, dst_type=torch_npu.float8_e4m3fn)
         exp_i8, row_idx, group_list, _ = torch_npu.npu_moe_init_routing_v2(
             xq_in.view(torch.int8),
             topk_idx_i32,
@@ -1533,6 +1542,47 @@ def _fused_moe_op(
     )
 
 
+@torch.library.custom_op("infix_v1::fused_moe", mutates_args=())
+def _fused_moe_op(
+    x_2d: torch.Tensor,
+    gate_weight: torch.Tensor,
+    router_bias: torch.Tensor | None,
+    w_gate_up: torch.Tensor,
+    w_down: torch.Tensor,
+    num_experts: int,
+    top_k: int,
+    routed_scaling_factor: float,
+    norm_topk_prob: bool,
+    swiglu_limit: float,
+    shared_out_2d: torch.Tensor | None,
+    residual_2d: torch.Tensor | None,
+    w_gate_up_scale: torch.Tensor | None,
+    w_down_scale: torch.Tensor | None,
+    quant_mode: str,
+    gate_weight_t: torch.Tensor | None,
+    router_precision: str,
+) -> torch.Tensor:
+    return _routed_moe_impl(
+        x_2d,
+        gate_weight,
+        router_bias,
+        w_gate_up,
+        w_down,
+        num_experts,
+        top_k,
+        routed_scaling_factor,
+        norm_topk_prob,
+        swiglu_limit,
+        shared_out_2d,
+        residual_2d,
+        w_gate_up_scale,
+        w_down_scale,
+        quant_mode,
+        gate_weight_t,
+        router_precision,
+    )
+
+
 @_fused_moe_op.register_fake
 def _fused_moe_fake(
     x_2d: torch.Tensor,
@@ -1554,6 +1604,155 @@ def _fused_moe_fake(
     router_precision: str,
 ) -> torch.Tensor:
     return torch.empty_like(x_2d)
+
+
+@torch.library.custom_op("infix_v1::moe_block_shared_quant", mutates_args=())
+def _moe_block_shared_quant_op(
+    x_2d: torch.Tensor,
+    sh_bf16_gu_w: torch.Tensor,
+    sh_bf16_dn_w: torch.Tensor,
+    sh_mx_gu_w_t: torch.Tensor,
+    sh_mx_gu_s_t: torch.Tensor,
+    sh_mx_dn_w_t: torch.Tensor,
+    sh_mx_dn_s_t: torch.Tensor,
+    mxfp8_thresh: int,
+    shared_swiglu_limit: float,
+    gate_weight: torch.Tensor,
+    router_bias: torch.Tensor | None,
+    w_gate_up: torch.Tensor,
+    w_down: torch.Tensor,
+    num_experts: int,
+    top_k: int,
+    routed_scaling_factor: float,
+    norm_topk_prob: bool,
+    swiglu_limit: float,
+    w_gate_up_scale: torch.Tensor | None,
+    w_down_scale: torch.Tensor | None,
+    quant_mode: str,
+    gate_weight_t: torch.Tensor | None,
+    router_precision: str,
+) -> torch.Tensor:
+    num_tokens, hd = x_2d.shape
+    if (
+        num_tokens >= mxfp8_thresh
+        and quant_mode in ("mxfp8", "w4a8_mxfp4")
+        and _HAS_TRITON
+        and hd % 64 == 0
+    ):
+        xq, xs = torch_npu.npu_dynamic_mx_quant(x_2d, dst_type=torch_npu.float8_e4m3fn)
+        gu = _mxfp8_matmul_prequant_op(xq, xs, sh_mx_gu_w_t, sh_mx_gu_s_t, False, 0)
+        act_q, act_s = _swiglu_mx_quant_op(gu, shared_swiglu_limit)
+        shared_out = _mxfp8_matmul_prequant_op(act_q, act_s, sh_mx_dn_w_t, sh_mx_dn_s_t, False, 0)
+    else:
+        gu = torch.nn.functional.linear(x_2d, sh_bf16_gu_w)
+        act = infix_v1_swiglu(gu, limit=shared_swiglu_limit)
+        shared_out = torch.nn.functional.linear(act, sh_bf16_dn_w)
+        xq = xs = None
+    return _routed_moe_impl(
+        x_2d,
+        gate_weight,
+        router_bias,
+        w_gate_up,
+        w_down,
+        num_experts,
+        top_k,
+        routed_scaling_factor,
+        norm_topk_prob,
+        swiglu_limit,
+        shared_out,
+        None,
+        w_gate_up_scale,
+        w_down_scale,
+        quant_mode,
+        gate_weight_t,
+        router_precision,
+        prequant_x=xq,
+        prequant_x_scale=xs,
+    )
+
+
+@_moe_block_shared_quant_op.register_fake
+def _moe_block_shared_quant_fake(
+    x_2d: torch.Tensor,
+    sh_bf16_gu_w: torch.Tensor,
+    sh_bf16_dn_w: torch.Tensor,
+    sh_mx_gu_w_t: torch.Tensor,
+    sh_mx_gu_s_t: torch.Tensor,
+    sh_mx_dn_w_t: torch.Tensor,
+    sh_mx_dn_s_t: torch.Tensor,
+    mxfp8_thresh: int,
+    shared_swiglu_limit: float,
+    gate_weight: torch.Tensor,
+    router_bias: torch.Tensor | None,
+    w_gate_up: torch.Tensor,
+    w_down: torch.Tensor,
+    num_experts: int,
+    top_k: int,
+    routed_scaling_factor: float,
+    norm_topk_prob: bool,
+    swiglu_limit: float,
+    w_gate_up_scale: torch.Tensor | None,
+    w_down_scale: torch.Tensor | None,
+    quant_mode: str,
+    gate_weight_t: torch.Tensor | None,
+    router_precision: str,
+) -> torch.Tensor:
+    return torch.empty_like(x_2d)
+
+
+def infix_v1_moe_block_forward(
+    x: torch.Tensor,
+    sh_bf16_gu_w: torch.Tensor,
+    sh_bf16_dn_w: torch.Tensor,
+    sh_gate_up_mx: InfixV1MXFP8Linear,
+    sh_down_mx: InfixV1MXFP8Linear,
+    *,
+    mxfp8_thresh: int,
+    shared_swiglu_limit: float,
+    gate_weight: torch.Tensor,
+    router_bias: torch.Tensor | None,
+    w_gate_up: torch.Tensor,
+    w_down: torch.Tensor,
+    num_experts: int,
+    top_k: int,
+    routed_scaling_factor: float = 2.0,
+    norm_topk_prob: bool = True,
+    swiglu_limit: float = 0.0,
+    w_gate_up_scale: torch.Tensor | None = None,
+    w_down_scale: torch.Tensor | None = None,
+    quant_mode: str = "mxfp8",
+    gate_weight_t: torch.Tensor | None = None,
+    router_precision: str = "hf32",
+) -> torch.Tensor:
+    """Dynamo-safe single-quant shared + routed MoE block for prefill and decode."""
+    orig_shape = x.shape
+    x_2d = x.reshape(-1, orig_shape[-1])
+    out = _moe_block_shared_quant_op(
+        x_2d,
+        sh_bf16_gu_w,
+        sh_bf16_dn_w,
+        sh_gate_up_mx.w_t,
+        sh_gate_up_mx.s_t,
+        sh_down_mx.w_t,
+        sh_down_mx.s_t,
+        int(mxfp8_thresh),
+        float(shared_swiglu_limit),
+        gate_weight,
+        router_bias,
+        w_gate_up,
+        w_down,
+        int(num_experts),
+        int(top_k),
+        float(routed_scaling_factor),
+        bool(norm_topk_prob),
+        float(swiglu_limit),
+        w_gate_up_scale,
+        w_down_scale,
+        str(quant_mode),
+        gate_weight_t,
+        str(router_precision),
+    )
+    return out.view(orig_shape)
 
 
 def infix_v1_fused_moe_forward(

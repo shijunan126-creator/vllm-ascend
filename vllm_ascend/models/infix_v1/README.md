@@ -214,3 +214,17 @@ Single-card, no-HCCL follow-up on the 5-layer real-weight slice (`torch_npu 2.10
   - **Decode TPOT (`cudagraph_capture_sizes=[1, 8, 64]`, median of 3)**:
     - Standalone `FIA_v2.out` page-local vs contiguous (`5 GiB`): `120.0 -> 99.7 us` (`scatter_pa`: `22.1 -> 5.5 us`); SWA `sparse_mode=0` vs `4`: `B=8: 34.0 -> 26.1 us/layer`, `B=64: 200.0 -> 99.8 us/layer` (2.00x).
     - 5L V2 `B=1, L=1024`: `2.0901 -> 2.0763 ms` (`-0.66%`); `B=8, L=256`: `4.0491 -> 4.0254 ms` (`-0.59%`); `B=64, L=256`: `7.2434 -> 7.1196 ms` (`-1.71%`); `B=64, L=512`: `8.2865 -> 8.1030 ms` (`-2.21%`); `B=64, L=2048`: `9.2639 -> 9.1239 ms` (`-1.51%`).
+
+### Phase 3 Update — FullAttn-Only MXFP8 KV Cache (`P1`) & Prefill Optimization (`P2`)
+
+- **Opt-In FullAttn-Only MXFP8 KV Cache (`INFIX_ENABLE_FULL_MXFP8_KV=1`, optional `INFIX_V_SCALE_PATH`)**:
+  - `models/infix_v1/model.py` + `models/infix_v1/ring_swa.py` + `attention/attention_c8_mxfp.py`: switches FullAttn layers (`not is_sliding`) to `AscendC8MXFPAttentionBackendImpl` (`quant_flash_attn`, `block_size=1024, page_size_padded=1_310_720` when shared with SWA `256` BF16 ring, else `block_size=512`), caches FP32 `sinks`, passes `head_dim_v`, and loads per-channel E8M0 V scales into non-persistent buffers (`v_cache_scale`, `v_cache_scale_float_reciprocal`). SWA stays BF16 2-block ring (`can_share_full_and_sliding_kv_cache` & `worker/v2/attn_utils.py`, `worker/v2/utils.py`).
+  - **950PR V2 Gates (`VLLM_USE_V2_MODEL_RUNNER=1`, 5L real weights)**:
+    - **Capacity**: 42L `KVCacheManager` (`num_blocks=5461`, `L=512..65536`) expands `780/682/546/420/287/170/94/50` -> `780/780/682/546/390 (+35.9%)/248 (+45.9%)/143 (+52.1%)/78 (+56.0%)`; 5L real V2 KV budget expands `12,744,746` (`1508.61x`) -> `17,645,922` (`2088.77x`, `+38.46%`).
+    - **E2E Decode TPOT (`FULL_DECODE_ONLY`, `[1, 8, 64, 128]`)**: `B=64 L=2048: 9.4518 -> 9.6855 ms`; `B=64 L=4096: 15.3526 -> 14.8463 ms (-3.3%)`; `B=64 L=8192: 32.3011 -> 21.1678 ms (-34.5%, 1.53x)`; `B=128 L=4096: 33.7237 -> 29.1576 ms (-13.5%, 1.16x)`; `B=128 L=8192: 64.4373 -> 37.4631 ms (-41.9%, 1.72x)`.
+    - **Accuracy (`L=512..8192`)**: Layer 0 calibrated `cos = 0.99975..0.99996`, E2E `top1_match = 4/4` (`s0_pcos = 0.949..0.977`).
+- **Prefill Optimization (`P2`) & FIA_v2 Short-Prompt Guard**:
+  - `models/infix_v1/ops.py` & `models/infix_v1/model.py`: Dynamo-safe `infix_v1::moe_block_shared_quant` custom op shares a single `npu_dynamic_mx_quant(x)` between `share_expert` and routed MoE at `T >= 128`, and updates `use_mxfp8_gmsqv2` to `<= 64 or 512..1024` from real Layer 1 MoE sweeps under router skew.
+  - `attention/attention_v1.py`: `_pad_short_asymmetric_tnd` guards CANN `FIA_v2` `TND` asymmetric SWA (`192/128`) alignment failures at `T < 8`; `_forward_ring_swa_chunked` adds zero-prefix fast path and batched `block_tables` D2H + pre-allocated copy.
+  - **5L V2 Prefill (`FULL_DECODE_ONLY`, `[1, 8]`, `L=8192`)**: `btok=8192`: `80.481 ms` (BF16-Full) / `79.092 ms` (MXFP8-Full, `103.6k tok/s`); `btok=2048`: `119.444 -> 118.038 ms` (BF16-Full) / `117.042 ms` (MXFP8-Full).
+

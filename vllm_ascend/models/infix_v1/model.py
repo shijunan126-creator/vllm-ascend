@@ -73,7 +73,7 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 
-from vllm_ascend.models.infix_v1.ring_swa import to_ring_swa_spec
+from vllm_ascend.models.infix_v1.ring_swa import is_infix_full_mxfp8_kv_enabled, to_ring_swa_spec
 from vllm_ascend.models.infix_v1.ops import (
     InfixV1AdaptiveMXFP8Linear,
     InfixV1MXFP8Linear,
@@ -82,6 +82,7 @@ from vllm_ascend.models.infix_v1.ops import (
     infix_v1_add_rms_norm,
     infix_v1_add_rms_norm_dynamic_mx_quant,
     infix_v1_fused_moe_forward,
+    infix_v1_moe_block_forward,
     infix_v1_qknorm_partial_rope,
     infix_v1_strided_qkv_qknorm_rope_kvcache,
     infix_v1_swiglu,
@@ -366,7 +367,39 @@ class InfixV1MoEBlock(nn.Module):
         self.quantize_experts(mode="fp8")
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        shared_out = self.share_expert(hidden_states)
+        sh = self.share_expert
+        if (
+            self.moe_quant_mode in ("mxfp8", "w4a8_mxfp4")
+            and sh.mxfp8_mode == "adaptive"
+            and sh.gate_up_mx is not None
+            and sh.down_mx is not None
+            and getattr(sh.gate_up_proj, "bias", None) is None
+            and getattr(sh.down_proj, "bias", None) is None
+        ):
+            return infix_v1_moe_block_forward(
+                hidden_states,
+                sh.gate_up_proj.weight,
+                sh.down_proj.weight,
+                sh.gate_up_mx,
+                sh.down_mx,
+                mxfp8_thresh=sh.mxfp8_adaptive_thresh,
+                shared_swiglu_limit=sh.swiglu_limit,
+                gate_weight=self.gate_weight,
+                router_bias=self.router_bias,
+                w_gate_up=self._w_gate_up_view if self._w_gate_up_view is not None else self.w_gate_up,
+                w_down=self._w_down_view if self._w_down_view is not None else self.w_down,
+                num_experts=self.num_experts,
+                top_k=self.top_k,
+                routed_scaling_factor=self.routed_scaling_factor,
+                norm_topk_prob=self.norm_topk_prob,
+                swiglu_limit=self.swiglu_limit,
+                w_gate_up_scale=self._w_gate_up_scale_view if self._w_gate_up_scale_view is not None else self.w_gate_up_scale,
+                w_down_scale=self._w_down_scale_view if self._w_down_scale_view is not None else self.w_down_scale,
+                quant_mode=self.moe_quant_mode,
+                gate_weight_t=self._gate_weight_t,
+                router_precision=self.router_precision,
+            )
+        shared_out = sh(hidden_states)
         return infix_v1_fused_moe_forward(
             hidden_states,
             self.gate_weight,
@@ -519,6 +552,50 @@ class InfixV1Attention(nn.Module):
                 return spec
 
             self.attn.get_kv_cache_spec = _aligned_swa_kv_cache_spec  # type: ignore[method-assign]
+        elif not self.is_sliding and is_infix_full_mxfp8_kv_enabled():
+            from vllm_ascend.attention.attention_c8_mxfp import (
+                AscendC8MXFPAttentionBackend,
+                AscendC8MXFPAttentionBackendImpl,
+                mxfp_cache_spec,
+            )
+
+            self.attn.kv_cache_torch_dtype = torch.float8_e4m3fn
+            if hasattr(self.attn, "impl"):
+                self.attn.attn_backend = AscendC8MXFPAttentionBackend
+                self.attn.impl.__class__ = AscendC8MXFPAttentionBackendImpl
+                self.attn.impl.enable_hamming_sparse = False
+
+            v_width = self.num_kv_heads * self.v_head_dim
+            v_scale_raw = torch.full((v_width,), 127, dtype=torch.uint8)
+            v_scale_path = os.environ.get("INFIX_V_SCALE_PATH", "")
+            if v_scale_path and os.path.exists(v_scale_path):
+                loaded = torch.load(v_scale_path, map_location="cpu")
+                key_candidates = [f"{prefix}.attn", f"layer_{layer_idx}", str(layer_idx)]
+                for kc in key_candidates:
+                    if kc in loaded:
+                        v_scale_raw.copy_(loaded[kc].to(torch.uint8).flatten()[:v_width])
+                        break
+            v_scale_raw.view(torch.int8).masked_fill_(v_scale_raw.view(torch.int8) == 0, 127)
+            v_exp = v_scale_raw.to(torch.float32) - 127.0
+            v_recip = (1.0 / torch.exp2(v_exp)).to(torch.bfloat16)
+            self.attn.register_buffer("v_cache_scale", v_scale_raw, persistent=False)
+            self.attn.register_buffer("v_cache_scale_float_reciprocal", v_recip, persistent=False)
+
+            if hasattr(self.attn, "get_kv_cache_spec"):
+                _orig_full_spec = self.attn.get_kv_cache_spec
+
+                def _full_mxfp8_kv_cache_spec(vllm_config: Any, _orig=_orig_full_spec) -> Any:
+                    spec = _orig(vllm_config)
+                    if spec is not None:
+                        if os.environ.get("INFIX_ENABLE_SHARED_KV", "0") == "1":
+                            # 2 x 512 PA_NZ kernel blocks (1,081,344 B) padded to 1,310,720 B SWA page
+                            spec = replace(spec, block_size=1024, page_size_padded=1_310_720)
+                        else:
+                            spec = replace(spec, block_size=512)
+                        return mxfp_cache_spec(spec)
+                    return spec
+
+                self.attn.get_kv_cache_spec = _full_mxfp8_kv_cache_spec  # type: ignore[method-assign]
         self.qkv_mx: InfixV1MXFP8Linear | None = None
         self.o_proj_mx: InfixV1MXFP8Linear | None = None
         self.o_proj_adaptive: InfixV1AdaptiveMXFP8Linear | None = None
