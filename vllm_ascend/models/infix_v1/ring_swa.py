@@ -155,6 +155,9 @@ class InfiXRingSWAManager(SlidingWindowManager):
     def add_local_computed_blocks(self, *args, **kwargs) -> None:
         return
 
+    def allocate_external_computed_blocks(self, *args, **kwargs) -> None:
+        return
+
     def get_num_common_prefix_blocks(self, running_request_id) -> int:
         del running_request_id
         return 0
@@ -171,6 +174,7 @@ def register_infix_ring_swa(vllm_config) -> None:
     KVCacheSpecRegistry.register(
         InfiXRingSWASpec,
         InfiXRingSWAManager,
+        uniform_type_base_spec=SlidingWindowSpec,
     )
     _REGISTERED = True
 
