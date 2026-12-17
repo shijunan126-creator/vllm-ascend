@@ -48,6 +48,7 @@ import torch.nn.functional as F
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
+from vllm.logger import logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -568,13 +569,25 @@ class InfixV1Attention(nn.Module):
             v_width = self.num_kv_heads * self.v_head_dim
             v_scale_raw = torch.full((v_width,), 127, dtype=torch.uint8)
             v_scale_path = os.environ.get("INFIX_V_SCALE_PATH", "")
+            v_scale_loaded = False
             if v_scale_path and os.path.exists(v_scale_path):
                 loaded = torch.load(v_scale_path, map_location="cpu")
                 key_candidates = [f"{prefix}.attn", f"layer_{layer_idx}", str(layer_idx)]
                 for kc in key_candidates:
                     if kc in loaded:
                         v_scale_raw.copy_(loaded[kc].to(torch.uint8).flatten()[:v_width])
+                        v_scale_loaded = True
                         break
+            if not v_scale_loaded:
+                message = (
+                    f"InfiX-V1 FullAttn layer {layer_idx} has no calibrated V scale in "
+                    f"{v_scale_path or '<unset>'}; using the default E8M0 scale 127. "
+                    "Calibrate every FullAttn layer (INFIX_V_SCALE_PATH) or set "
+                    "INFIX_REQUIRE_V_SCALE=1 to fail fast."
+                )
+                if os.environ.get("INFIX_REQUIRE_V_SCALE", "0") == "1":
+                    raise ValueError(message)
+                logger.warning(message)
             v_scale_raw.view(torch.int8).masked_fill_(v_scale_raw.view(torch.int8) == 0, 127)
             v_exp = v_scale_raw.to(torch.float32) - 127.0
             v_recip = (1.0 / torch.exp2(v_exp)).to(torch.bfloat16)
