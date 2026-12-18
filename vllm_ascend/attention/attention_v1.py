@@ -764,7 +764,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self._is_ring_swa = (
             self.sliding_window is not None
             and getattr(text_config, "model_type", None) == "infix_v1"
-            and is_infix_ring_swa_enabled()
+            and is_infix_ring_swa_enabled(self.vllm_config)
         )
 
     def _graph_metadata_layer_name(self, layer: AttentionLayer | None = None) -> str | None:

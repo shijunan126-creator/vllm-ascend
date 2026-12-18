@@ -13,8 +13,13 @@ entire lifetime (both prefill and decode):
   from ``[B0, B1]`` BEFORE calling ``reshape_and_cache``.
 - In single-token decode (``Q_S=1``), ``FIA_v2`` executes masklessly
   (``atten_mask=None, sparse_mode=0, actual_seq_kvlen=min(seq_len, 512)``).
-- Prefix caching is disabled cleanly for SWA by keeping ``prefix_cacheable=True``
-  while returning zero hits, capping the hybrid prefix hit at 0.
+- If ``cache_config.enable_prefix_caching`` is true, the ring is not
+  installed: the standard ``SlidingWindowManager`` is used instead so the
+  hybrid prefix cache can retain stable blocks. Prefix caching takes priority
+  over the ring capacity optimization.
+- On the ring path, prefix caching is disabled cleanly for SWA by keeping
+  ``prefix_cacheable=True`` while returning zero hits, capping the hybrid
+  prefix hit at 0.
 """
 from __future__ import annotations
 
@@ -22,20 +27,41 @@ import os
 from dataclasses import dataclass, fields
 
 from vllm.utils.math_utils import cdiv
+from vllm.logger import init_logger
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import SlidingWindowSpec
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+
+logger = init_logger(__name__)
+
+_RING_PREFIX_CACHE_WARNED = False
 
 
 def is_infix_full_mxfp8_kv_enabled() -> bool:
     return os.environ.get("INFIX_ENABLE_FULL_MXFP8_KV", "0") == "1"
 
 
-def is_infix_ring_swa_enabled() -> bool:
-    return (
+def is_infix_ring_swa_enabled(vllm_config=None) -> bool:
+    if not (
         os.environ.get("INFIX_ENABLE_SHARED_KV", "0") == "1"
         and os.environ.get("INFIX_ENABLE_RING_SWA", "0") == "1"
-    )
+    ):
+        return False
+    if vllm_config is not None:
+        cache_config = getattr(vllm_config, "cache_config", None)
+        if getattr(cache_config, "enable_prefix_caching", False):
+            # The two-block ring overwrites old SWA pages, so it cannot keep
+            # stable prefix-cache blocks. Prefix caching takes priority; fall
+            # back to the standard SlidingWindowManager path.
+            global _RING_PREFIX_CACHE_WARNED
+            if not _RING_PREFIX_CACHE_WARNED:
+                logger.warning(
+                    "InfiX ring SWA is disabled because prefix caching is enabled; "
+                    "falling back to the standard SlidingWindowManager."
+                )
+                _RING_PREFIX_CACHE_WARNED = True
+            return False
+    return True
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -182,7 +208,7 @@ def register_infix_ring_swa(vllm_config) -> None:
 def to_ring_swa_spec(spec, vllm_config):
     if not isinstance(spec, SlidingWindowSpec):
         return spec
-    if not is_infix_ring_swa_enabled():
+    if not is_infix_ring_swa_enabled(vllm_config):
         return spec
     register_infix_ring_swa(vllm_config)
     if type(spec) is InfiXRingSWASpec:
