@@ -491,7 +491,9 @@ class NPUModelRunner(GPUModelRunner):
             cache_dtype=self.cache_config.cache_dtype,
             excluded_cache_components=excluded_cache_components,
         )
-        if is_c8_mxfp_kv_quant(self.vllm_config):
+        from vllm_ascend.models.infix_v1.ring_swa import is_infix_full_mxfp8_kv_enabled
+
+        if is_c8_mxfp_kv_quant(self.vllm_config) or is_infix_full_mxfp8_kv_enabled():
             # The zeroer skips the static V scales (4th tuple component); the
             # wrapper restores them on pages reassigned from Mamba.
             self.kv_block_zeroer = C8KVBlockZeroer(  # type: ignore[assignment]
