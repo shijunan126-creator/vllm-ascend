@@ -841,8 +841,8 @@ def _allocate_sparse_c8_indexer_tensors(
     Both returned tensors are logical views into the same underlying storage:
 
         sparse_c8_raw
-            ©À©¤©¤ dsa_k_tensor        int8 raw bytes
-            ©¸©¤©¤ dsa_k_scale_tensor  scale dtype raw bytes stored as int8 view
+            â”œâ”€â”€ dsa_k_tensor        int8 raw bytes
+            â””â”€â”€ dsa_k_scale_tensor  scale dtype raw bytes stored as int8 view
 
     `dsa_k_scale_tensor` is still returned as int8 raw storage. Later reshape
     code should continue to use:
