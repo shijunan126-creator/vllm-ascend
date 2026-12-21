@@ -23,11 +23,14 @@ CANN 9.3.0-beta.2 against full 5-layer hybrid repeating unit [0, 1, 2, 3, 4]
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn as nn
 import torch_npu
 
 ACL_FORMAT_FRACTAL_NZ = 29
+_DISABLE_FUSED_MOE_INIT_QUANT = os.environ.get("INFIX_DISABLE_FUSED_MOE_INIT_QUANT", "0") == "1"
 
 try:
     from vllm.triton_utils import tl, triton
@@ -1357,9 +1360,47 @@ def _routed_moe_impl(
     )
     gl_type = 0 if use_mxfp8_gmsqv2 else 1
 
-    # Adaptive Pre-Routing MXFP8 Quant (T>=128): 13x less quant + 2x less routing HBM (1.61x faster, bit-exact)
-    use_preroute_mx = quant_mode in ("mxfp8", "w4a8_mxfp4") and num_tokens >= 128 and _HAS_TRITON and hd % 64 == 0
-    if use_preroute_mx:
+    # Fused Routing + MXFP8 Quant (CANN 9.3 quant_mode=3): eliminates both DynamicMxQuant
+    # and _infix_v1_scatter_mx_scale_kernel (1.36x-1.55x faster across T=1..8192).
+    use_fused_mx_init = (
+        not _DISABLE_FUSED_MOE_INIT_QUANT
+        and quant_mode in ("mxfp8", "w4a8_mxfp4")
+        and x_2d.dtype == torch.bfloat16
+        and hd % 64 == 0
+    )
+    # Ultra-low-BS fused GMM2 + FinalizeRouting beats GMM2 + npu_moe_finalize_routing at T<=2.
+    use_fused_gmm2_finalize = (
+        quant_mode == "mxfp8"
+        and num_tokens <= 2
+        and residual_2d is None
+    )
+    row_idx_type = 1 if use_fused_gmm2_finalize else 0
+
+    # Adaptive Pre-Routing MXFP8 Quant (fallback when fused quant_mode=3 is disabled or non-BF16).
+    use_preroute_mx = (
+        not use_fused_mx_init
+        and quant_mode in ("mxfp8", "w4a8_mxfp4")
+        and num_tokens >= 128
+        and _HAS_TRITON
+        and hd % 64 == 0
+    )
+    if use_fused_mx_init:
+        ex_q, row_idx, group_list, ex_s_2d = torch_npu.npu_moe_init_routing_v2(
+            x_2d,
+            topk_idx_i32,
+            active_num=num_tokens * top_k,
+            expert_capacity=-1,
+            expert_num=num_experts,
+            drop_pad_mode=0,
+            expert_tokens_num_type=gl_type,
+            expert_tokens_num_flag=True,
+            quant_mode=3,
+            active_expert_range=[0, num_experts],
+            row_idx_type=row_idx_type,
+        )
+        ex_s = ex_s_2d.reshape(num_tokens * top_k, hd // 64, 2)
+        exp_x = None
+    elif use_preroute_mx:
         if prequant_x is not None and prequant_x_scale is not None:
             xq_in, xs_in = prequant_x, prequant_x_scale
         else:
@@ -1375,7 +1416,7 @@ def _routed_moe_impl(
             expert_tokens_num_flag=True,
             quant_mode=-1,
             active_expert_range=[0, num_experts],
-            row_idx_type=0,
+            row_idx_type=row_idx_type,
         )
         ex_q = exp_i8.view(torch.float8_e4m3fn)
         scale_cols = hd // 32
@@ -1401,12 +1442,12 @@ def _routed_moe_impl(
             expert_tokens_num_flag=True,
             quant_mode=-1,
             active_expert_range=[0, num_experts],
-            row_idx_type=0,
+            row_idx_type=row_idx_type,
         )
         ex_q = ex_s = None
 
     if quant_mode == "w4a8_mxfp4":
-        if not use_preroute_mx:
+        if ex_q is None:
             ex_q, ex_s = torch_npu.npu_dynamic_mx_quant(exp_x, dst_type=torch_npu.float8_e4m3fn)
         gu = torch_npu.npu_grouped_matmul(
             [ex_q],
@@ -1440,7 +1481,7 @@ def _routed_moe_impl(
             output_dtype=x_2d.dtype,
         )[0]
     elif quant_mode == "mxfp8":
-        if not use_preroute_mx:
+        if ex_q is None:
             ex_q, ex_s = torch_npu.npu_dynamic_mx_quant(exp_x, dst_type=torch_npu.float8_e4m3fn)
         if use_mxfp8_gmsqv2:
             ac_q, ac_s = torch_npu.npu_grouped_matmul_swiglu_quant_v2(
@@ -1473,6 +1514,25 @@ def _routed_moe_impl(
                 per_token_scale_dtype=torch_npu.float8_e8m0fnu,
             )[0]
             ac_q, ac_s = infix_v1_swiglu_mx_quant(gu, limit=swiglu_limit)
+        if use_fused_gmm2_finalize:
+            orig_t = torch.div(row_idx, top_k, rounding_mode="floor").to(torch.int64)
+            sorted_w = topk_weights.reshape(-1)[row_idx]
+            out_f32 = torch_npu.npu_grouped_matmul_finalize_routing(
+                x=ac_q,
+                w=w_down,
+                group_list=group_list,
+                scale=w_down_scale,
+                pertoken_scale=ac_s,
+                shared_input=shared_out_2d,
+                logit=sorted_w,
+                row_index=orig_t,
+                dtype=torch.float32,
+                output_bs=num_tokens,
+                group_list_type=gl_type,
+                scale_dtype=torch_npu.float8_e8m0fnu,
+                pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+            )
+            return out_f32.to(x_2d.dtype)
         down = torch_npu.npu_grouped_matmul(
             [ac_q],
             [w_down],

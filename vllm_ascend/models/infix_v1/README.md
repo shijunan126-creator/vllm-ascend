@@ -271,3 +271,36 @@ Single-card, no-HCCL follow-up on the 5-layer real-weight slice (`torch_npu 2.10
   | `B128_L2048` | `19.75 ms` | `19.54 ms` | `-1.0%` | `6,481.6` | `6,549.3` | `21.16 ms` (`20.08+1.08`) | `20.85 ms` (`19.69+1.14`) |
   | `B128_L4096` | `20.62 ms` | `19.97 ms` | `-3.2%` | `6,208.3` | `6,411.1` | `21.87 ms` (`20.76+1.11`) | `21.20 ms` (`20.08+1.12`) |
   | `B128_L8192` | `21.49 ms` | `19.99 ms` | `-7.0%` | `5,954.9` | `6,401.9` | `23.07 ms` (`21.81+1.24`) | `21.38 ms` (`20.16+1.13`) |
+
+### Phase 3 Update — MoE Fused Routing/Quant & Attention `TensorMove` / Ring-SWA Gather Optimization (2026-12-21)
+
+- **Optimizations landed** (`vllm_ascend/models/infix_v1/ops.py`, `vllm_ascend/attention/attention_v1.py`):
+  1. **Fused MoE Routing + MXFP8 Quant (`npu_moe_init_routing_v2(..., quant_mode=3)`)**: eliminates both `npu_dynamic_mx_quant` and `_infix_v1_scatter_mx_scale_kernel` for BF16 `mxfp8`/`w4a8_mxfp4` inputs (`1.36x-1.55x` faster across `T=1..8192`; `INFIX_DISABLE_FUSED_MOE_INIT_QUANT=1` reverts to pre-routing quant + Triton scale scatter). `ex_s` (`float8_e8m0fnu`, reshaped to `(T*K, hd//64, 2)`) feeds `npu_grouped_matmul` and `GMSQv2` directly.
+  2. **Ultra-low-BS fused `GMM2 + FinalizeRouting` (`T <= 2`, `mxfp8`)**: uses `npu_grouped_matmul_finalize_routing` (`row_idx_type=1`, `dtype=torch.float32`, `orig_t=row_idx//top_k`, `sorted_w=topk_weights.reshape(-1)[row_idx]`, fused `shared_input`), saving `18.2 us` at `T=1` (`1.46x`) and `24.0 us` at `T=2` (`1.31x`). `T >= 4` stays on `GMM2 + npu_moe_finalize_routing` (measured faster on 950PR).
+  3. **Zero-copy `FIA.out` & self-copy elimination**: `AscendAttentionBackendImpl._forward_ring_swa_chunked` writes directly into `output[:num_tokens]` via `torch.ops.npu.npu_fused_infer_attention_score_v2.out` when contiguous 3D `[T, H, Dv]`, and `AscendAttentionBackendImpl.forward` guards all three `output[:num_tokens] = attn_output[:num_tokens]` lines with `if attn_output is not output:`.
+  4. **Strided Triton Ring-SWA Chunked KV Gather (`_ring_swa_gather_kv_tiled_kernel`)**: replaces the per-request Python `.copy_()` loop and `.cpu()` `block_tables` D2H sync with a single load-balanced tiled Triton kernel supporting explicit page/token strides (`INFIX_ENABLE_SHARED_KV=1` shared pools) and per-step `tile_meta` caching on `attn_metadata`.
+- **Unit & `NPUGraph` parity** (950PR):
+  - `_routed_moe_impl` (`mxfp8`, `T=1..2048`): `cos = 0.999962..0.999971`; `NPUGraph` replay (`T=1, 2, 64, 128`): `cos = 1.000000` (exact).
+  - `_ring_swa_gather_kv_tiled_kernel` + `FIA.out`: bit-exact (`torch.equal` True).
+- **Profiler verification (`prof_mix_034_opt*.txt`, 3 steady mixed steps `nt=8192`)**:
+  - `_infix_v1_scatter_mx_scale_kernel`: `3.631 -> 0.000 ms/step` (eliminated).
+  - `TensorMove`: `4.525 ms/step (399 calls/step) -> 0.462 ms/step (3 calls/step)` (only `QuantFlashAttn` output copies remain).
+  - `_ring_swa_gather_kv_tiled_kernel`: `1.092 ms/step` (replaces `1.808 ms/step` of `TensorMove`s + removes `.cpu()` D2H sync; `0` fallback hits).
+  - Total mixed step: `139.763 -> 134.614 ms/step` (opt1, MoE+FIA+self-copy) / `138.291 ms/step` (opt2, strided Triton gather, under ~3-5% slower run-to-run NPU clock).
+- **End-to-end 9L P1 MXFP8 perf (`p1_perf_9l.py mxfp8_9l`, median)**:
+
+  | Case | Pre-opt `0.34.0` (`fixed`) | Post-opt `0.34.0` | Speedup |
+  | :--- | ---: | ---: | ---: |
+  | `B64_L2048` | `18.70 ms` | `17.14 ms` | `1.09x` (`-8.3%`) |
+  | `B64_L4096` | `30.07 ms` | `21.26 ms` | `1.41x` (`-29.3%`) |
+  | `B64_L8192` | `40.98 ms` | `30.21 ms` | `1.36x` (`-26.3%`) |
+  | `B128_L4096` | `66.43 ms` | `35.38 ms` | `1.88x` (`-46.7%`) |
+  | `B128_L8192` | `79.46 ms` | `52.32 ms` | `1.52x` (`-34.1%`) |
+  | `Prefill L8192` | `156.80 ms` | `154.38 ms` | `-2.42 ms` (`-1.5%`) |
+
+- **True `B=64 / B=128` FULL-graph decode (`100.0%` `CUDAGraphMode.FULL`, `bench_true_fullgraph_decode_9l.py mxfp8`)**:
+  - `B64_L2048/4096/8192`: `15.39 / 16.16 / 15.75 ms` -> `16.11 / 15.94 / 15.92 ms`.
+  - `B128_L2048/4096/8192`: `19.54 / 19.97 / 19.99 ms` -> `19.39 / 19.84 / 19.98 ms`.
+- **Accuracy gate (`p1_accuracy_gate_9l.py mx9`)**:
+  - `opt` vs `fix` (pre-opt MXFP8): `12/12` exact greedy tokens on `L=2048/4096/8192` (`s0_pcos = 0.9650 / 0.9870 / 0.9983`; `layer0_prefill_last = 1.0000`, `layer4/8_prefill_last = 0.9840..0.9989 / 0.9909..0.9978`). On `L=512`, `opt` flipped a flat near-tie at step 0 (`679: -7.98` vs `1094: -8.06`), raising `s0_pcos` vs BF16 `base9` from `0.8978 -> 0.9389` (`layer0/4/8_prefill_last` vs `base9`: `1.0000 / 0.9929 / 0.9857`).
+  - 4-prompt mean `s0_pcos` vs BF16 `base9`: `0.9412` (`opt`) vs `0.9373` (`fix`).

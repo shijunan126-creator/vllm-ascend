@@ -618,9 +618,98 @@ try:
             tl.store(key_cache_ptr + slot * kc_stride_s + h * kc_stride_h + dk_offs, k_val, mask=dk_mask)
             v_val = tl.load(val_ptr + t * v_stride_t + h * v_stride_h + dv_offs, mask=dv_mask)
             tl.store(val_cache_ptr + slot * vc_stride_s + h * vc_stride_h + dv_offs, v_val, mask=dv_mask)
+    @triton.jit
+    def _ring_swa_gather_kv_tiled_kernel(
+        key_cache_ptr,
+        val_cache_ptr,
+        key_ptr,
+        val_ptr,
+        block_tables_ptr,
+        tile_meta_ptr,
+        out_k_ptr,
+        out_v_ptr,
+        bt_stride0,
+        kc_stride0,
+        kc_stride1,
+        vc_stride0,
+        vc_stride1,
+        k_stride0,
+        v_stride0,
+        num_tiles,
+        K_ELEMS: tl.constexpr,
+        V_ELEMS: tl.constexpr,
+        K_BLOCK: tl.constexpr,
+        V_BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        num_progs = tl.num_programs(0)
+        k_offs = tl.arange(0, K_BLOCK)
+        k_mask = k_offs < K_ELEMS
+        v_offs = tl.arange(0, V_BLOCK)
+        v_mask = v_offs < V_ELEMS
+
+        for tid in range(pid, num_tiles, num_progs):
+            m_base = tid * 5
+            dst = tl.load(tile_meta_ptr + m_base + 0)
+            rows = tl.load(tile_meta_ptr + m_base + 1)
+            src_off = tl.load(tile_meta_ptr + m_base + 2)
+            req_id = tl.load(tile_meta_ptr + m_base + 3)
+            bl_par = tl.load(tile_meta_ptr + m_base + 4)
+
+            if bl_par >= 0:
+                phys_blk = tl.load(block_tables_ptr + req_id * bt_stride0 + bl_par).to(tl.int64)
+                kc_base = phys_blk * kc_stride0 + src_off * kc_stride1
+                vc_base = phys_blk * vc_stride0 + src_off * vc_stride1
+                for r in range(rows):
+                    k_val = tl.load(key_cache_ptr + kc_base + r * kc_stride1 + k_offs, mask=k_mask)
+                    tl.store(out_k_ptr + (dst + r) * K_ELEMS + k_offs, k_val, mask=k_mask)
+                    v_val = tl.load(val_cache_ptr + vc_base + r * vc_stride1 + v_offs, mask=v_mask)
+                    tl.store(out_v_ptr + (dst + r) * V_ELEMS + v_offs, v_val, mask=v_mask)
+            else:
+                for r in range(rows):
+                    k_val = tl.load(key_ptr + (src_off + r) * k_stride0 + k_offs, mask=k_mask)
+                    tl.store(out_k_ptr + (dst + r) * K_ELEMS + k_offs, k_val, mask=k_mask)
+                    v_val = tl.load(val_ptr + (src_off + r) * v_stride0 + v_offs, mask=v_mask)
+                    tl.store(out_v_ptr + (dst + r) * V_ELEMS + v_offs, v_val, mask=v_mask)
 except ImportError:
     triton = None
     _asymmetric_reshape_and_cache_kernel = None
+    _ring_swa_gather_kv_tiled_kernel = None
+
+
+def _build_ring_swa_tile_meta(
+    req_ranges: list[tuple[int, int, int, int]],
+    blk_size: int,
+    device: torch.device,
+    tile_rows: int = 64,
+) -> tuple[torch.Tensor, int]:
+    meta: list[int] = []
+    dst = 0
+    for r, (q_s, q_e, prefix_len, prev_len) in enumerate(req_ranges):
+        if prev_len > 0:
+            cur = prefix_len - prev_len
+            while cur < prefix_len:
+                blk_logical = cur // blk_size
+                in_blk = cur - blk_logical * blk_size
+                step = min(prefix_len - cur, blk_size - in_blk)
+                bl_par = blk_logical & 1
+                off = 0
+                while off < step:
+                    chunk = min(tile_rows, step - off)
+                    meta.extend((dst + off, chunk, in_blk + off, r, bl_par))
+                    off += chunk
+                dst += step
+                cur += step
+        q_len = q_e - q_s
+        if q_len > 0:
+            off = 0
+            while off < q_len:
+                chunk = min(tile_rows, q_len - off)
+                meta.extend((dst + off, chunk, q_s + off, r, -1))
+                off += chunk
+            dst += q_len
+    num_tiles = len(meta) // 5
+    return torch.tensor(meta, dtype=torch.int32, device=device), num_tiles
 
 
 def _asymmetric_reshape_and_cache_triton(
@@ -1727,40 +1816,132 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 v_raw = v_raw[..., :hv]
             v_in = v_raw.contiguous()
         else:
-            bt_cpu = attn_metadata.block_tables[: len(actual_seq_qlen), :2].cpu().tolist()
             nkv, hk = int(key.shape[1]), int(key.shape[2])
             k_in = torch.empty((total_kv, nkv, hk), dtype=key.dtype, device=key.device)
             v_in = torch.empty((total_kv, nkv, hv), dtype=value.dtype, device=value.device)
-            dst = 0
-            for r, (q_s, q_e, prefix_len, prev_len) in enumerate(req_ranges):
-                if prev_len > 0:
-                    cur = prefix_len - prev_len
-                    while cur < prefix_len:
-                        blk_logical = cur // blk_size
-                        in_blk = cur - blk_logical * blk_size
-                        step = min(prefix_len - cur, blk_size - in_blk)
-                        phys_blk = bt_cpu[r][blk_logical & 1]
-                        k_in[dst : dst + step].copy_(self.key_cache[phys_blk, in_blk : in_blk + step])
-                        v_src = self.value_cache[phys_blk, in_blk : in_blk + step]
-                        if v_src.shape[-1] != hv:
-                            v_src = v_src[..., :hv]
-                        v_in[dst : dst + step].copy_(v_src)
-                        dst += step
-                        cur += step
-                q_len = q_e - q_s
-                if q_len > 0:
-                    k_in[dst : dst + q_len].copy_(key[q_s:q_e])
-                    v_cur = value[q_s:q_e]
-                    if v_cur.shape[-1] != hv:
-                        v_cur = v_cur[..., :hv]
-                    v_in[dst : dst + q_len].copy_(v_cur)
-                    dst += q_len
+            use_triton_gather = (
+                _ring_swa_gather_kv_tiled_kernel is not None
+                and total_kv > 0
+                and key.device.type == "npu"
+                and self.key_cache.dtype == key.dtype
+                and self.value_cache.dtype == value.dtype
+                and self.key_cache.ndim == 4
+                and self.value_cache.ndim == 4
+                and int(self.value_cache.shape[-1]) == hv
+                and int(value.shape[-1]) == hv
+                and int(self.key_cache.shape[-1]) == hk
+                and int(self.key_cache.shape[-2]) == nkv
+                and int(self.value_cache.shape[-2]) == nkv
+                and self.key_cache.stride(3) == 1
+                and self.key_cache.stride(2) == hk
+                and self.value_cache.stride(3) == 1
+                and self.value_cache.stride(2) == hv
+                and key.stride(2) == 1
+                and key.stride(1) == hk
+                and value.stride(2) == 1
+                and value.stride(1) == hv
+            )
+            if use_triton_gather:
+                cache_key = (blk_size, win, num_tokens, total_kv)
+                meta_cache = getattr(attn_metadata, "_ring_swa_tile_meta_cache", None)
+                if meta_cache is not None and cache_key in meta_cache:
+                    tile_meta, num_tiles = meta_cache[cache_key]
+                else:
+                    tile_meta, num_tiles = _build_ring_swa_tile_meta(req_ranges, blk_size, key.device)
+                    try:
+                        if meta_cache is None:
+                            meta_cache = {}
+                            attn_metadata._ring_swa_tile_meta_cache = meta_cache
+                        meta_cache[cache_key] = (tile_meta, num_tiles)
+                    except AttributeError:
+                        pass
+                if num_tiles > 0:
+                    k_elems = nkv * hk
+                    v_elems = nkv * hv
+                    _ring_swa_gather_kv_tiled_kernel[(min(48, num_tiles),)](
+                        self.key_cache,
+                        self.value_cache,
+                        key,
+                        value,
+                        attn_metadata.block_tables,
+                        tile_meta,
+                        k_in,
+                        v_in,
+                        attn_metadata.block_tables.stride(0),
+                        self.key_cache.stride(0),
+                        self.key_cache.stride(1),
+                        self.value_cache.stride(0),
+                        self.value_cache.stride(1),
+                        key.stride(0),
+                        value.stride(0),
+                        num_tiles,
+                        K_ELEMS=k_elems,
+                        V_ELEMS=v_elems,
+                        K_BLOCK=triton.next_power_of_2(k_elems),
+                        V_BLOCK=triton.next_power_of_2(v_elems),
+                    )
+            else:
+                bt_cpu = attn_metadata.block_tables[: len(actual_seq_qlen), :2].cpu().tolist()
+                dst = 0
+                for r, (q_s, q_e, prefix_len, prev_len) in enumerate(req_ranges):
+                    if prev_len > 0:
+                        cur = prefix_len - prev_len
+                        while cur < prefix_len:
+                            blk_logical = cur // blk_size
+                            in_blk = cur - blk_logical * blk_size
+                            step = min(prefix_len - cur, blk_size - in_blk)
+                            phys_blk = bt_cpu[r][blk_logical & 1]
+                            k_in[dst : dst + step].copy_(self.key_cache[phys_blk, in_blk : in_blk + step])
+                            v_src = self.value_cache[phys_blk, in_blk : in_blk + step]
+                            if v_src.shape[-1] != hv:
+                                v_src = v_src[..., :hv]
+                            v_in[dst : dst + step].copy_(v_src)
+                            dst += step
+                            cur += step
+                    q_len = q_e - q_s
+                    if q_len > 0:
+                        k_in[dst : dst + q_len].copy_(key[q_s:q_e])
+                        v_cur = value[q_s:q_e]
+                        if v_cur.shape[-1] != hv:
+                            v_cur = v_cur[..., :hv]
+                        v_in[dst : dst + q_len].copy_(v_cur)
+                        dst += q_len
         q_ring = query[:num_tokens]
         qlen_ring, kvlen_ring = actual_seq_qlen, kv_cu
         if self.head_size_v != self.head_size and num_tokens < 8:
             q_ring, k_in, v_in, qlen_ring, kvlen_ring, _ = self._pad_short_asymmetric_tnd(
                 q_ring, k_in, v_in, qlen_ring, kvlen_ring
             )
+        can_write_in_place = (
+            q_ring.shape[0] == num_tokens
+            and output.dim() == 3
+            and output.shape[1] == self.num_heads
+            and output.shape[2] == self.head_size_v
+            and output[:num_tokens].is_contiguous()
+        )
+        if can_write_in_place:
+            out_view = output[:num_tokens].view(num_tokens, self.num_heads, self.head_size_v)
+            lse_empty = torch.empty((0,), dtype=torch.float32, device=query.device)
+            torch.ops.npu.npu_fused_infer_attention_score_v2.out(
+                q_ring,
+                k_in,
+                v_in,
+                num_query_heads=self.num_heads,
+                num_key_value_heads=self.num_kv_heads,
+                input_layout="TND",
+                pre_tokens=win - 1,
+                next_tokens=0,
+                atten_mask=attn_metadata.attn_mask,
+                sparse_mode=4,
+                softmax_scale=self.scale,
+                block_table=None,
+                block_size=blk_size,
+                actual_seq_qlen=qlen_ring,
+                actual_seq_kvlen=kvlen_ring,
+                learnable_sink=self.sinks,
+                out=[out_view, lse_empty],
+            )
+            return output
         attn_output, _ = torch_npu.npu_fused_infer_attention_score_v2(
             q_ring,
             k_in,
@@ -1851,7 +2032,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if ring_swa_deferred_cache:
             attn_output = self._forward_ring_swa_chunked(query, key, value, kv_cache, attn_metadata, output)
             self.reshape_and_cache(query, key, value, kv_cache, attn_metadata, output)
-            output[:num_tokens] = attn_output[:num_tokens]
+            if attn_output is not output:
+                output[:num_tokens] = attn_output[:num_tokens]
             return output
 
         output_padded = None
@@ -1874,13 +2056,15 @@ class AscendAttentionBackendImpl(AttentionImpl):
             not attn_metadata.causal or self.attn_type == AttentionType.ENCODER_ONLY
         ):
             attn_output = self._forward_encoder_attention(query, key, value, attn_metadata, output)
-            output[:num_tokens] = attn_output[:num_tokens]
+            if attn_output is not output:
+                output[:num_tokens] = attn_output[:num_tokens]
             return output
         if output_padded is not None:
             attn_output = self.forward_impl(query, key, value, kv_cache, attn_metadata, output_padded)
         else:
             attn_output = self.forward_impl(query, key, value, kv_cache, attn_metadata, output)
-        output[:num_tokens] = attn_output[:num_tokens]
+        if attn_output is not output:
+            output[:num_tokens] = attn_output[:num_tokens]
         return output
 
 
