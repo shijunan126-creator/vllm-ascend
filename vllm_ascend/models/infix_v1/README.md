@@ -244,3 +244,30 @@ Single-card, no-HCCL follow-up on the 5-layer real-weight slice (`torch_npu 2.10
 - **V-scale guard (landed)**: `models/infix_v1/model.py` now warns when a FullAttn layer has no calibrated V scale in `INFIX_V_SCALE_PATH`; `INFIX_REQUIRE_V_SCALE=1` makes this a hard error. This prevents a 5L-only scale file from silently using E8M0 `127` on newly added layers. Verified on the 9L model with the 5L scale file (Layer 8 warning).
 - **Not landed — per-layer Full BF16/MXFP8 mixing**: an opt-in `INFIX_FULL_MXFP8_SKIP_LAYERS` experiment (layer 8 BF16, layers 0/4 MXFP8, shared+ring) initialised KV but failed on the first forward in `npu_scatter_pa_kv_cache` with `key.dim1=4 vs key_cache.dim2=8`. The installed `vllm-ascend 0.30.0.post2` shared-pool/hybrid-group path does not support mixed Full BF16/MXFP8 groups; the patch was reverted. 9L P1 is currently all-Full MXFP8 or all-Full BF16; a per-layer precision policy needs KV-manager/group work.
 - **Environment note**: these 9L measurements used the installed `vllm-ascend 0.30.0.post2` / vLLM 0.30.0 V2 runtime. The local repo's `worker/v2/attn_utils.py`, `model_runner.py` and `utils.py` are newer than that package (upstream vLLM API differences), so exact reproduction requires aligning the deployed package first. Detailed tables, parity/accuracy artifacts and the failed-attempt log are in `infix_v1_phase3_9layer_scale_results.md` (`dsh-work`).
+
+### Phase 3 Update — 0.34.0 P1 MXFP8 Regression Root-Cause Fixes & True FULL-Graph Decode Benchmark (2026-12-21)
+
+- **Root causes of `0.34.0` vs `0.30.0` `nt=8192` mixed-step regression (`140.390 -> 148.409 ms/step`, `+8.019 ms`, `+5.71%`)**:
+  1. **FP32 Router GEMM (`MatMulV3`, `+6.224 ms/step`, 77.6%)**: `vllm_ascend/worker/worker.py:642-646` in `0.34.0` sets `CubeMathType.KEEP_DTYPE` on A5 for non-expert FP32 linears (Step-3.7-Flash workaround), slowing InfiX-V1's 8 MoE router matmuls (`[8192, 4096] @ [4096, 288]`, FP32) from `~138 us` to `~887 us` each (`1.114 -> 7.338 ms/step`).
+     - **Fix**: `AscendInfixV1ForCausalLM.__init__` in `models/infix_v1/model.py` explicitly enables `allow_hf32 = True` + `CubeMathType.USE_HF32` on A5 (override with `INFIX_ROUTER_KEEP_DTYPE=1`), leaving `worker.py` untouched for other models. Standalone microbench: `883.3 -> 127.4 us` (`cos=0.9999999`, Top-13 routing overlap `99.96%`).
+  2. **`C8KVBlockZeroer.zero_block_ids()` advanced indexing (`Slice + ViewCopy`, `+1.654 ms/step`, 20.6%)**: on packet-strided C8 `value_scale_cache` views, `value_scale_cache[page_indices] = ...` fell back to ACLNN `IndexPut` `Slice` + `ViewCopy` scanning the full cache (`~285 + 293 us` per FullAttn layer).
+     - **Fix**: `worker/v2/utils.py` coalesces contiguous physical block runs and calls `self.fill(value_scale, value_scale_cache[start*ratio : end*ratio])`.
+  3. **`QuantFlashAttn` (P1 MXFP8 FullAttn)**: `11.730 -> 11.757 ms/step` (`+0.2%`) — no regression in P1 attention itself.
+- **Profiler verification (`kernel_details.csv`, 3 steady mixed steps `idx=16..18`, `nt=8192`)**:
+  - `MatMulV3`: `7.338 -> 1.105 ms/step` (`-6.233 ms`); `Slice`: `0.858 -> 0.000 ms/step`; `ViewCopy`: `0.880 -> 0.012 ms/step`.
+  - **Total**: `148.409 -> 139.763 ms/step` (`-8.646 ms / -5.83%`, faster than `0.30.0`'s `140.390 ms`).
+- **`p1_perf_9l.py` recovery (9L P1 MXFP8, median)**:
+  - `B64_L2048`: `20.83 -> 18.70 ms` (`0.30.0`: `19.84 ms`); `B64_L4096`: `30.82 -> 30.07 ms` (`30.90 ms`); `B64_L8192`: `43.92 -> 40.98 ms` (`42.65 ms`).
+  - `B128_L4096`: `63.67 -> 66.43 ms` (`64.39 ms`); `B128_L8192`: `89.29 -> 79.46 ms` (`79.78 ms`, `-11.0%`).
+  - `Prefill L8192`: `165.11 -> 156.80 ms` (`157.66 ms`, `-5.0%`).
+- **Accuracy parity (`p1_accuracy_gate_9l.py mx9`)**: fixed `mx9` vs pre-fix `mx9` matches `16/16` greedy tokens (`4/4` at `L=512/2048/4096/8192`), `s0_pcos = 0.9990..0.9997`, layer `cos >= 0.999999 / 0.9980 / 0.9911` (L0/L4/L8).
+- **Benchmark note & true `B=64 / B=128` FULL-graph decode (`0.34.0`, `bench_true_fullgraph_decode_9l.py`)**: in `p1_perf_9l.py` (`max_num_batched_tokens=8192`, default `enable_chunked_prefill=True`), `max_tokens=8/32` causes early requests to finish before the `B`-th prompt finishes prefill, so `nt == 128` never occurs (`(t32 - t8)/24` amplifies mixed-step deltas by `128/24 = 5.333×`). Setting `max_tokens = ceil(B*L/8192) + 30` yields `100.0%` `CUDAGraphMode.FULL` replay (`steady=26` steps per case):
+
+  | Case | BF16 Pipelined TPOT | P1 MXFP8 Pipelined TPOT | Δ | BF16 tok/s | P1 MXFP8 tok/s | BF16 `npu_exec` (`fg + prep`) | P1 MXFP8 `npu_exec` (`fg + prep`) |
+  | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | `B64_L2048` | `16.15 ms` | `15.39 ms` | `-4.7%` | `3,962.4` | `4,158.1` | `17.19 ms` (`16.24+0.85`) | `16.18 ms` (`15.27+0.91`) |
+  | `B64_L4096` | `16.54 ms` | `16.16 ms` | `-2.3%` | `3,869.1` | `3,960.2` | `17.60 ms` (`16.73+0.86`) | `16.83 ms` (`15.94+0.89`) |
+  | `B64_L8192` | `16.90 ms` | `15.75 ms` | `-6.8%` | `3,787.2` | `4,063.0` | `17.92 ms` (`17.05+0.87`) | `16.63 ms` (`15.71+0.89`) |
+  | `B128_L2048` | `19.75 ms` | `19.54 ms` | `-1.0%` | `6,481.6` | `6,549.3` | `21.16 ms` (`20.08+1.08`) | `20.85 ms` (`19.69+1.14`) |
+  | `B128_L4096` | `20.62 ms` | `19.97 ms` | `-3.2%` | `6,208.3` | `6,411.1` | `21.87 ms` (`20.76+1.11`) | `21.20 ms` (`20.08+1.12`) |
+  | `B128_L8192` | `21.49 ms` | `19.99 ms` | `-7.0%` | `5,954.9` | `6,401.9` | `23.07 ms` (`21.81+1.24`) | `21.38 ms` (`20.16+1.13`) |

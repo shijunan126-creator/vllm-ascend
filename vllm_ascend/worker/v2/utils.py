@@ -157,26 +157,22 @@ class C8KVBlockZeroer:
                 raise IndexError(f"C8 physical block ID out of range: {bad} (num_blocks={num_blocks})")
         if self.delegate is not None:
             self.delegate.zero_block_ids(block_ids)
-        # Restore every page of the batch with one indexed copy per cache entry (the same
-        # broadcast-assignment form kv_connector._restore uses) instead of a Python fill()
-        # per block, where each call costs a slice + view construction + copy_ launch.
-        ids = None
-        ids_device = None
-        for value_scale, value_scale_cache, ratio in self.entries:
-            if ids is None or ids_device != value_scale_cache.device:
-                ids = torch.tensor(block_ids, dtype=torch.long, device=value_scale_cache.device)
-                ids_device = value_scale_cache.device
-            if ratio == 1:
-                page_indices = ids
+        # Coalesce contiguous physical block runs and refill via self.fill() slices.
+        # On packet-strided C8 caches, advanced indexing (value_scale_cache[page_indices] = ...)
+        # falls back to ACLNN IndexPut Slice + ViewCopy scanning the whole cache (~280 us each).
+        sorted_ids = sorted(set(block_ids))
+        runs: list[tuple[int, int]] = []
+        run_start = run_end = sorted_ids[0]
+        for bid in sorted_ids[1:]:
+            if bid == run_end + 1:
+                run_end = bid
             else:
-                # [b0*ratio .. b0*ratio+ratio-1, b1*ratio ..] : one flat, duplicate-free page list
-                page_indices = (
-                    (ids * ratio).unsqueeze(1) + torch.arange(ratio, device=ids.device).view(1, -1)
-                ).flatten()
-            source = value_scale.view(
-                1, value_scale_cache.shape[1], value_scale_cache.shape[2], 1, value_scale_cache.shape[4], 1
-            )
-            value_scale_cache[page_indices] = source.expand(page_indices.numel(), *value_scale_cache.shape[1:])
+                runs.append((run_start, run_end + 1))
+                run_start = run_end = bid
+        runs.append((run_start, run_end + 1))
+        for value_scale, value_scale_cache, ratio in self.entries:
+            for start_b, end_b in runs:
+                self.fill(value_scale, value_scale_cache[start_b * ratio : end_b * ratio])
 
 
 if TYPE_CHECKING:

@@ -972,6 +972,21 @@ class AscendInfixV1ForCausalLM(nn.Module, SupportsPP):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
+        if os.environ.get("INFIX_ROUTER_KEEP_DTYPE", "0") != "1":
+            try:
+                from vllm_ascend.utils import is_950
+
+                if is_950() and hasattr(torch, "npu") and hasattr(torch.npu, "CubeMathType"):
+                    torch.npu.matmul.allow_hf32 = True
+                    torch.npu.matmul.cube_math_type = torch.npu.CubeMathType.USE_HF32
+                    from vllm.logger import init_logger
+
+                    init_logger(__name__).info_once(
+                        "InfiX-V1 on A5: enabled USE_HF32 for fp32 router matmuls "
+                        "(override with INFIX_ROUTER_KEEP_DTYPE=1)."
+                    )
+            except Exception:
+                pass
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         self.config = config
